@@ -174,6 +174,14 @@ results. Those remain target-hardware acceptance work.
   step; an unapproved plug-in drive mounts with no approval click; a
   non plug-in device is still refused; a drive unmounted by hand is not
   remounted by the watcher until it is unplugged or mounted again.
+- 1.0.8: a drive the desktop mounted under `/media` stays in the Vault list
+  even when Aurora's service user cannot open it; a desktop mount has no
+  Unmount or Eject action; the watcher leaves a desktop mount alone (no
+  unmount, no take-over); **Use for Aurora Library** mounts a bare drive and
+  saves the choice, uses a usable desktop mount where it is, releases a
+  read-only desktop mount and mounts it under Aurora's root, keeps the old
+  choice when the desktop mount is busy, and refuses an internal disk; the
+  chosen drive comes first in the Vault, the Library id and Chronicle uploads.
 - The helper releases only paths strictly inside its own mount root or the
   media roots: `/`, `/etc`, `/media` and `/var/lib/aurora` are refused.
 - NTFS resolves to `ntfs3`, `ntfs-3g` or the kernel driver as available, and an

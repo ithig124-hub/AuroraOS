@@ -483,7 +483,10 @@ def test_system_mounted_drives_are_used_where_they_are(admin, monkeypatch):
     assert volume.state == "mounted"
     assert volume.capabilities["adopt"] is False
     assert volume.capabilities["mount"] is False
-    assert volume.capabilities["unmount"] is True
+    # 1.0.8: a mount the computer desktop owns is never unmounted from the card.
+    assert volume.capabilities["unmount"] is False
+    assert volume.capabilities["eject"] is False
+    assert "computer desktop" in volume.capabilities["reason"]
 
     # No approval record is needed to list the drive as mounted and usable.
     unapproved = dataclasses.replace(volume, approved=False, capabilities={})
@@ -578,7 +581,8 @@ def test_a_mount_aurora_cannot_write_to_says_whose_it_is(admin, tmp_path):
         assert access["read"] is True
         assert access["write"] is False
         assert access["mode"] == "0555"
-        assert "Fix write access" in access["reason"]
+        assert "read-only for Aurora" in access["reason"]
+        assert "Use for Aurora Library" in access["reason"]
         assert access["owner"]
     finally:
         point.chmod(0o755)
@@ -927,3 +931,184 @@ def test_an_already_mounted_reply_is_adopted_when_the_mount_is_visible(admin, mo
             "SELECT last_mount FROM volumes WHERE stable_id = ?", ("fs:CHILL",)
         ).fetchone()
     assert row["last_mount"]
+
+
+# ---------------------------------------------------------------------------
+# 1.0.8: pick the connected USB drive (also a desktop mount under /media)
+# ---------------------------------------------------------------------------
+
+def test_a_desktop_mount_is_never_unmounted_or_taken_over_by_the_watcher(admin, monkeypatch):
+    """A mount the computer desktop owns is left alone until the owner taps."""
+    settings = dataclasses.replace(load_settings(), demo_mode=False)
+    ensure_directories(settings)
+    volume = storage.Volume(
+        stable_id="fs:CHILL", name="sdb1", device="/dev/sdb1", label="CHILLDRIVE", fstype="exfat",
+        size=1, removable=True, transport="usb", approved=True, auto_mount=True,
+        mountpoint="/media/pi/CHILLDRIVE", state="mounted",
+    )
+
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("the watcher touched a desktop mount")
+
+    monkeypatch.setattr(storage, "discover", lambda *a, **k: [dataclasses.replace(volume)])
+    monkeypatch.setattr(storage, "adopt", refuse)
+    monkeypatch.setattr(storage, "_helper_call", refuse)
+    monkeypatch.setattr(
+        storage, "probe_access",
+        lambda v, cache=True: {"checked": True, "read": False, "write": False, "reason": "read-only"},
+    )
+    monkeypatch.setattr(storage.platform_info, "helper_available", lambda: True)
+
+    results = storage.AutoMounter(settings).run_once()
+    assert results == [{
+        "stable_id": "fs:CHILL", "outcome": "external", "mountpoint": "/media/pi/CHILLDRIVE",
+    }]
+
+
+def _library_stick(mountpoint):
+    return storage.Volume(
+        stable_id="fs:CHILL", name="sdb1", device="/dev/sdb1", label="CHILLDRIVE", fstype="exfat",
+        size=1, removable=True, transport="usb", mountpoint=mountpoint, state="mounted",
+    )
+
+
+def test_using_a_bare_drive_for_the_library_mounts_it_and_saves_the_choice(admin, monkeypatch):
+    settings = dataclasses.replace(load_settings(), demo_mode=False)
+    ensure_directories(settings)
+    target = settings.mount_root / "CHILLDRIVE"
+    state = {"mountpoint": None}
+    calls: list[str] = []
+
+    def fake_helper(_settings, payload, timeout=20.0):
+        calls.append(payload["action"])
+        if payload["action"] == "storage.mount":
+            assert payload["params"]["target"] == str(target)
+            state["mountpoint"] = str(target)
+            return {"ok": True, "result": {"mounted": True}}
+        raise AssertionError(payload["action"])
+
+    monkeypatch.setattr(storage, "discover", lambda *a, **k: [_library_stick(state["mountpoint"])])
+    monkeypatch.setattr(storage, "_helper_call", fake_helper)
+    monkeypatch.setattr(storage, "_sibling_names", lambda *_a, **_k: set())
+    monkeypatch.setattr(storage.platform_info, "probe_mount_support", lambda: (True, ""))
+    monkeypatch.setattr(
+        storage, "probe_access",
+        lambda v, cache=True: {"checked": True, "read": True, "write": True, "reason": ""},
+    )
+
+    response = admin.post("/api/v1/storage/volumes/fs:CHILL/library")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["ok"] is True
+    assert body["volume"]["is_library"] is True
+    assert body["volume"]["mountpoint"] == str(target)
+    assert calls == ["storage.mount"]
+    assert storage.library_drive_id(settings) == "fs:CHILL"
+
+    summary = admin.get("/api/v1/storage?fresh=1").json()
+    assert summary["library_drive"] == "fs:CHILL"
+    stick = next(item for item in summary["volumes"] if item["stable_id"] == "fs:CHILL")
+    assert stick["is_library"] is True
+
+
+def test_a_usable_desktop_mount_is_used_where_it_is_with_one_tap(admin, monkeypatch):
+    """Read and write through the desktop mount: nothing is unmounted or mounted."""
+    settings = dataclasses.replace(load_settings(), demo_mode=False)
+    ensure_directories(settings)
+
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("Aurora touched a usable desktop mount")
+
+    monkeypatch.setattr(storage, "discover", lambda *a, **k: [_library_stick("/media/pi/CHILLDRIVE")])
+    monkeypatch.setattr(storage, "_helper_call", refuse)
+    monkeypatch.setattr(storage.platform_info, "probe_mount_support", lambda: (True, ""))
+    monkeypatch.setattr(
+        storage, "probe_access",
+        lambda v, cache=True: {"checked": True, "read": True, "write": True, "reason": ""},
+    )
+
+    response = admin.post("/api/v1/storage/volumes/fs:CHILL/library")
+    assert response.status_code == 200, response.text
+    assert response.json()["volume"]["mountpoint"] == "/media/pi/CHILLDRIVE"
+    assert storage.library_drive_id(settings) == "fs:CHILL"
+
+
+def test_using_a_read_only_desktop_mount_takes_it_over_with_one_tap(admin, monkeypatch):
+    """The tap is the consent: release the desktop mount, mount under Aurora."""
+    settings = dataclasses.replace(load_settings(), demo_mode=False)
+    ensure_directories(settings)
+    target = settings.mount_root / "CHILLDRIVE"
+    state = {"mountpoint": "/media/pi/CHILLDRIVE"}
+    calls: list[dict] = []
+
+    def fake_helper(_settings, payload, timeout=20.0):
+        calls.append(payload)
+        action = payload["action"]
+        if action == "storage.unmount":
+            assert payload["params"]["target"] == "/media/pi/CHILLDRIVE"
+            state["mountpoint"] = None
+            return {"ok": True, "result": {"unmounted": True}}
+        if action == "storage.mount":
+            state["mountpoint"] = str(target)
+            return {"ok": True, "result": {"mounted": True}}
+        raise AssertionError(action)
+
+    def fake_probe(volume, cache=True):
+        writable = str(volume.mountpoint or "") == str(target)
+        return {
+            "checked": True, "read": True, "write": writable,
+            "reason": "" if writable else "This drive is read-only for Aurora.",
+        }
+
+    monkeypatch.setattr(storage, "discover", lambda *a, **k: [_library_stick(state["mountpoint"])])
+    monkeypatch.setattr(storage, "_helper_call", fake_helper)
+    monkeypatch.setattr(storage, "_sibling_names", lambda *_a, **_k: set())
+    monkeypatch.setattr(storage.platform_info, "probe_mount_support", lambda: (True, ""))
+    monkeypatch.setattr(storage, "probe_access", fake_probe)
+
+    response = admin.post("/api/v1/storage/volumes/fs:CHILL/library")
+    assert response.status_code == 200, response.text
+    assert [call["action"] for call in calls] == ["storage.unmount", "storage.mount"]
+    assert response.json()["volume"]["mountpoint"] == str(target)
+    assert storage.library_drive_id(settings) == "fs:CHILL"
+
+
+def test_a_busy_desktop_mount_keeps_the_old_library_choice(admin, monkeypatch):
+    settings = dataclasses.replace(load_settings(), demo_mode=False)
+    ensure_directories(settings)
+
+    def fake_helper(_settings, payload, timeout=20.0):
+        assert payload["action"] == "storage.unmount"
+        return {
+            "ok": False,
+            "error": {"code": "busy", "message": "The volume is in use; Aurora will not force-unmount it."},
+        }
+
+    monkeypatch.setattr(storage, "discover", lambda *a, **k: [_library_stick("/media/pi/CHILLDRIVE")])
+    monkeypatch.setattr(storage, "_helper_call", fake_helper)
+    monkeypatch.setattr(storage.platform_info, "probe_mount_support", lambda: (True, ""))
+    monkeypatch.setattr(
+        storage, "probe_access",
+        lambda v, cache=True: {"checked": True, "read": True, "write": False, "reason": "read-only"},
+    )
+
+    response = admin.post("/api/v1/storage/volumes/fs:CHILL/library")
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "busy"
+    assert storage.library_drive_id(settings) == ""
+
+
+def test_an_internal_disk_cannot_be_the_library(admin, monkeypatch):
+    settings = dataclasses.replace(load_settings(), demo_mode=False)
+    ensure_directories(settings)
+    internal = storage.Volume(
+        stable_id="disk:INTERNAL", name="sda1", device="/dev/sda1", label="DATA", fstype="ext4",
+        size=1, removable=False, transport="sata", mountpoint=str(settings.mount_root / "DATA"),
+    )
+    monkeypatch.setattr(storage, "discover", lambda *a, **k: [internal])
+    monkeypatch.setattr(storage.platform_info, "probe_mount_support", lambda: (True, ""))
+
+    response = admin.post("/api/v1/storage/volumes/disk:INTERNAL/library")
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "not_plug_in"
+    assert storage.library_drive_id(settings) == ""

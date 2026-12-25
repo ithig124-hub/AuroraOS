@@ -116,6 +116,25 @@ def adopt(stable_id: str, request: Request, current: dict = Depends(require_writ
         _raise(exc)
 
 
+@router.post("/volumes/{stable_id:path}/library")
+def use_for_library(stable_id: str, request: Request, current: dict = Depends(require_write)) -> dict:
+    """Make this connected drive the Aurora Library and the Vault (one tap).
+
+    A drive the desktop mounted under /media is used where it is when Aurora can
+    read and write it; otherwise this tap releases the desktop mount and mounts
+    the drive under Aurora's own root.
+    """
+    try:
+        return {
+            "ok": True,
+            "volume": storage.use_for_library(
+                request.app.state.settings, stable_id, current["username"]
+            ),
+        }
+    except storage.StorageError as exc:
+        _raise(exc)
+
+
 @router.post("/volumes/{stable_id:path}/access")
 def access(
     stable_id: str,

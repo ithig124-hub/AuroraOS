@@ -175,8 +175,19 @@ A drive the kernel already has mounted under `/mnt/aurora/drives` is Aurora's ow
 mount: it is listed as `mounted` (or `read-only`), and pressing Mount adopts it
 (rechecks identity, tests read/write, records the mount and notifies) instead of
 refusing with "already mounted". A drive the system mounted elsewhere (for
-example a desktop mount under `/media`) is listed as `mounted` too, and the
-Vault, the Library and Chronicle use it where it is. Discovery reads
+example a desktop mount under `/media/<user>/<label>`) is listed as `mounted`
+too and stays in the Vault, the Aurora Library and the Chronicle drive list
+even when that folder belongs to the desktop user and is closed to Aurora's
+service user. Each connected drive has a one-tap **Use for Aurora Library**
+action in Storage: it saves the drive as the Vault, Library and Chronicle
+upload location by stable identity. A desktop mount Aurora can read and write
+is used where it is; when it is not usable there (the usual case: the desktop
+mounted it owned by its own user), that tap is the consent for Aurora to
+release the desktop mount and mount the drive under `/mnt/aurora/drives` with
+ownership, then repair ownership if needed. A busy desktop mount is refused,
+never force-unmounted. The background watcher never unmounts or takes over a
+desktop mount by itself, and a mount the desktop owns has no Unmount button.
+Discovery reads
 `/proc/self/mountinfo` as well as `lsblk`, because a mount the kernel has can be
 missing from `lsblk` (for example a FUSE exFAT mount), and the API and the
 helper run in the same host mount namespace so they always agree.

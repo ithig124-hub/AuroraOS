@@ -529,3 +529,76 @@ def test_vault_never_uses_the_system_library_while_a_drive_is_connected(admin, m
     assert [item["id"] for item in data["items"]] == ["library"]
     assert upload(admin, "back-in-library.txt", b"ok\n").status_code == 200
     assert (library / "back-in-library.txt").exists()
+
+
+def test_a_desktop_mounted_drive_under_media_stays_in_the_vault_list(admin, monkeypatch):
+    """1.0.8: a drive the desktop mounted under /media is listed even when
+    Aurora's service user cannot open the desktop user's folder.
+
+    /media/<user> normally belongs to the desktop user and is closed to other
+    accounts, so Path.exists() returned False and the drive was silently
+    dropped from the Vault and the Library: the Vault showed only the local
+    library while the USB stick was plugged in and open in the file browser.
+    """
+    if sys.platform == "win32":
+        pytest.skip("the media root rule only applies on POSIX")
+    volume = storage.Volume(
+        stable_id="fs:CHILL-MEDIA", name="sdb1", device="/dev/sdb1", label="CHILLDRIVE",
+        fstype="exfat", size=1, mountpoint="/media/pi/CHILLDRIVE", state="mounted",
+        removable=True, approved=True,
+    )
+    monkeypatch.setattr(storage, "discover", lambda *a, **k: [volume])
+    monkeypatch.setattr(
+        storage, "probe_access",
+        lambda v, cache=True: {
+            "checked": True, "read": False, "write": False,
+            "reason": "The computer desktop mounted this drive in a folder Aurora is not allowed to open.",
+        },
+    )
+
+    data = admin.get("/api/v1/files/roots").json()
+    assert data["preferred"] == "vol:fs:CHILL-MEDIA"
+    assert [item["id"] for item in data["items"]] == ["vol:fs:CHILL-MEDIA"]
+    assert data["items"][0]["path"] == "/media/pi/CHILLDRIVE"
+    assert data["items"][0]["access"]["write"] is False
+
+
+def test_the_drive_connected_to_the_library_is_used_by_the_vault_and_library(admin, monkeypatch):
+    """One tap on the new action moves the Vault, the Library and uploads."""
+    settings = load_settings()
+    studio_mount = settings.mount_root / "STUDIO"
+    chill_mount = settings.mount_root / "CHILLDRIVE"
+    studio_mount.mkdir(parents=True, exist_ok=True)
+    chill_mount.mkdir(parents=True, exist_ok=True)
+    (studio_mount / "studio.txt").write_text("studio", encoding="utf-8")
+    studio = storage.Volume(
+        stable_id="disk:TEST-0101", name="sdc1", device="/dev/sdc1", label="STUDIO",
+        fstype="ext4", mountpoint=str(studio_mount), state="mounted", removable=True, approved=True,
+    )
+    chill = storage.Volume(
+        stable_id="disk:TEST-0102", name="sdd1", device="/dev/sdd1", label="CHILLDRIVE",
+        fstype="vfat", mountpoint=str(chill_mount), state="mounted", removable=True, approved=True,
+    )
+    monkeypatch.setattr(storage, "discover", lambda *a, **k: [chill, studio])
+    monkeypatch.setattr(storage.platform_info, "probe_mount_support", lambda: (True, ""))
+    monkeypatch.setattr(
+        storage, "probe_access",
+        lambda v, cache=True: {"checked": True, "read": True, "write": True, "reason": ""},
+    )
+
+    # CHILLDRIVE is the name in Settings, but the owner picks STUDIO with one tap.
+    picked = admin.post("/api/v1/storage/volumes/disk:TEST-0101/library")
+    assert picked.status_code == 200, picked.text
+
+    roots = admin.get("/api/v1/files/roots").json()
+    assert roots["preferred"] == "vol:disk:TEST-0101"
+    assert [item["name"] for item in roots["items"]] == ["STUDIO", "CHILLDRIVE"]
+
+    listing = admin.get("/api/v1/files/list", params={"root_id": "library", "path": ""}).json()
+    assert listing["root"]["id"] == "vol:disk:TEST-0101"
+    assert "studio.txt" in {entry["name"] for entry in listing["entries"]}
+
+    written = upload(admin, "chosen.txt", b"chosen\n", root_id="library")
+    assert written.status_code == 200, written.text
+    assert (studio_mount / "chosen.txt").read_bytes() == b"chosen\n"
+    assert not (chill_mount / "chosen.txt").exists()

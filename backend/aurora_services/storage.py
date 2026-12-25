@@ -13,7 +13,9 @@ Safety rules encoded here (see docs/security.md):
   * a partition of an excluded device is excluded with it;
   * the identity used for approval is a filesystem UUID / PARTUUID / serial,
     never /dev/sdX;
-  * newly discovered devices are never mounted automatically;
+  * a mount the computer desktop owns is never unmounted or taken over on
+    Aurora's own initiative; only the owner's tap on “Use for Aurora Library”
+    releases it;
   * formatting, partitioning, erasing and filesystem repair do not exist in
     this module at all;
   * a mount is only requested through the privileged helper, which re-checks
@@ -48,8 +50,9 @@ SYSTEM_MOUNTPOINTS = {"/", "/boot", "/boot/efi", "/usr", "/var", "/home", "/root
 ROLES = {"general", "media", "backups", "projects", "archive"}
 
 # A desktop environment (or udisks) mounts plug-in drives under one of these
-# roots. Aurora may unmount such a volume in order to take it over, but it never
-# mounts into them: everything Aurora mounts lands under its own mount root.
+# roots. Aurora uses such a mount where it is. It releases the desktop mount
+# and mounts under its own root only when the owner taps “Use for Aurora
+# Library” for that drive; Aurora never mounts into these roots itself.
 EXTERNAL_MOUNT_ROOTS = (Path("/media"), Path("/run/media"), Path("/mnt"))
 REMOVABLE_TRANSPORTS = {"usb", "mmc", "sdio", "firewire", "usb-sata"}
 
@@ -441,6 +444,22 @@ def probe_access(volume: Volume, *, cache: bool = True) -> dict:
 
     try:
         info = point.stat()
+    except PermissionError:
+        # The computer desktop mounted the drive under /media/<user>, a folder
+        # that belongs to the desktop user and is normally closed to Aurora's
+        # service user. The drive is mounted and detected; Aurora just cannot
+        # look inside until the owner connects it with one tap.
+        result.update(
+            checked=True,
+            read=False,
+            write=False,
+            reason=(
+                "The computer desktop mounted this drive in a folder Aurora is not "
+                "allowed to open. Use for Aurora Library lets Aurora manage the drive."
+            ),
+        )
+        _access_cache[key] = (time.time(), copy.deepcopy(result))
+        return result
     except OSError as exc:
         result.update(reason=f"The mount point cannot be inspected: {exc.strerror or exc}.")
         return result
@@ -459,7 +478,7 @@ def probe_access(volume: Volume, *, cache: bool = True) -> dict:
         result["reason"] = (
             f"Aurora's service user {service_account()} is not allowed to read {point}: "
             f"it belongs to {result['owner']} with mode {result['mode']}. "
-            "Use “Fix write access” on this drive to give Aurora ownership."
+            "This drive is read-only for Aurora. Use for Aurora Library lets Aurora manage it."
         )
     except OSError as exc:
         result["read"] = False
@@ -490,8 +509,8 @@ def probe_access(volume: Volume, *, cache: bool = True) -> dict:
         result["reason"] = (
             f"Aurora can read this drive but not write to its top folder: {point} belongs to "
             f"{result['owner']} with mode {result['mode']}, while Aurora runs as "
-            f"{service_account()}. Use “Fix write access” to give Aurora ownership "
-            "of the drive's folders."
+            f"{service_account()}. This drive is read-only for Aurora. Use for Aurora "
+            "Library lets Aurora manage it and give Aurora ownership of the drive's folders."
         )
     except OSError as exc:
         result["write"] = False
@@ -637,14 +656,17 @@ def _derive_linux_state(volume: Volume, settings: Settings) -> None:
         # drives under its own mount root; if the system mounted the drive
         # first (under /media or anywhere else), Aurora uses that mount and
         # shows the drive as mounted. There is no approval or take-over step.
+        # 1.0.8: a mount the computer desktop owns is never unmounted from
+        # here. Unmount and Eject are offered only for a mount under Aurora's
+        # own root; the desktop mount is released only by the owner's tap on
+        # “Use for Aurora Library”.
         inside = _inside(Path(volume.mountpoint), settings.mount_root)
-        managed = inside or mounted_outside(volume.mountpoint)
         volume.state = "read-only" if volume.read_only else "mounted"
-        volume.capabilities["unmount"] = helper and managed
-        volume.capabilities["eject"] = volume.removable and helper and managed
-        if not managed:
+        volume.capabilities["unmount"] = helper and inside
+        volume.capabilities["eject"] = volume.removable and helper and inside
+        if not inside:
             volume.capabilities["reason"] = (
-                "Mounted by the system outside the places Aurora manages. Aurora uses it where it is."
+                "Mounted by the computer desktop. Aurora uses it where it is."
             )
         return
     if not volume.stable_id:
@@ -670,8 +692,9 @@ def _inside(path: Path, root: Path) -> bool:
 def mounted_outside(path: str | None) -> bool:
     """True when a mount point is one of the media roots a desktop uses.
 
-    These are the mounts Aurora is allowed to unmount (never forbidden, never
-    forced) so the volume can be taken over and mounted under Aurora's own root.
+    The helper may release a mount under these roots (never forced) so the
+    drive can be mounted under Aurora's own root, but only when the owner taps
+    “Use for Aurora Library” for that drive.
     """
     if not path:
         return False
@@ -691,7 +714,7 @@ def qualifies_as_media(volume: Volume) -> bool:
     removable flag, its hotplug flag, and the transport (a USB or SD/eMMC bridge
     is external even when the kernel calls the device fixed). The fourth is the
     mount point: a desktop mounting something under /media has decided it is
-    plug-in media, and Aurora can take that mount over.
+    plug-in media, and Aurora can use that mount.
     """
     if volume.removable or volume.hotplug:
         return True
@@ -1270,6 +1293,91 @@ def _ensure_policy(settings: Settings, volume: Volume) -> None:
     volume.auto_mount = True
 
 
+LIBRARY_DRIVE_SETTING = "storage.library_drive"
+
+
+def library_drive_id(settings: Settings) -> str:
+    """Stable identity of the drive the owner picked as the Aurora Library."""
+    try:
+        with db.session(settings) as conn:
+            value = db.get_setting(conn, LIBRARY_DRIVE_SETTING, "")
+    except Exception:
+        return ""
+    return str(value or "").strip()
+
+
+def use_for_library(settings: Settings, stable_id: str, actor: str) -> dict:
+    """Make one connected drive the Aurora Library and the Vault with one tap.
+
+    1.0.8: a drive the computer desktop mounted under /media, /run/media or
+    /mnt is used where it is when Aurora can read and write it. When it is not
+    usable there, this tap is the consent to release the desktop mount and
+    mount the drive under Aurora's own root, with ownership so Aurora can save
+    files. A bare drive is mounted first. The choice is saved by stable
+    identity, so the Vault, the Aurora Library and Chronicle uploads use this
+    drive at once.
+    """
+    available, reason = platform_info.probe_mount_support()
+    if not available:
+        raise StorageError("not_supported", reason or "Mounting is unavailable on this host.")
+    volume = find_volume(settings, stable_id, fresh=True)
+    if volume.system:
+        raise StorageError("protected_device", "The system device cannot be chosen as the Aurora Library.", 400)
+    if not is_plug_in(volume):
+        raise StorageError("not_plug_in", "Only a plug-in drive can be the Aurora Library.", 400)
+    if volume.fstype not in SUPPORTED_FILESYSTEMS:
+        raise StorageError(
+            "unsupported_filesystem",
+            f"Filesystem '{volume.fstype or 'none'}' is not supported. Aurora never formats drives.",
+            409,
+        )
+    _manual_unmounts.discard(volume.stable_id)
+    _ensure_policy(settings, volume)
+    if not volume.mountpoint:
+        mount(settings, volume.stable_id, actor)
+        volume = find_volume(settings, volume.stable_id, fresh=True)
+    elif not _inside(Path(volume.mountpoint), settings.mount_root):
+        access = probe_access(volume, cache=False)
+        usable = access.get("read") is True and access.get("write") is True
+        if not usable:
+            if not mounted_outside(volume.mountpoint):
+                raise StorageError(
+                    "not_managed",
+                    "That drive is mounted outside Aurora's mount root and outside the media roots "
+                    "Aurora manages.",
+                    409,
+                )
+            # The tap is the consent: release the desktop mount, then mount the
+            # drive under Aurora's root with its own ownership and write access.
+            adopt(settings, volume.stable_id, actor)
+            volume = find_volume(settings, volume.stable_id, fresh=True)
+    if volume.mountpoint and not volume.read_only:
+        access = probe_access(volume, cache=False)
+        if access.get("write") is False:
+            # Same automatic ownership repair the auto-mounter uses. A failure
+            # does not hide the choice: the card reports read-only honestly.
+            try:
+                grant_access(settings, volume.stable_id, recursive=True, actor=actor)
+            except StorageError:
+                pass
+    fresh = find_volume(settings, volume.stable_id, fresh=True)
+    fresh.access = probe_access(fresh, cache=False)
+    _forget_access(fresh.stable_id)
+    with db.session(settings) as conn:
+        db.set_setting(conn, LIBRARY_DRIVE_SETTING, fresh.stable_id, actor=actor)
+        db.audit(conn, actor, "storage.library", fresh.stable_id, "ok", f"library at {fresh.mountpoint}")
+        db.insert_notification(
+            conn,
+            "success",
+            f"{fresh.display_name} is now the Aurora Library",
+            f"The Vault, the Aurora Library and Chronicle uploads use {fresh.mountpoint or fresh.display_name}.",
+            source="storage",
+        )
+    result = fresh.to_dict()
+    result["is_library"] = True
+    return result
+
+
 def validate_mount(settings: Settings, volume: Volume, target: Path) -> list[str]:
     problems: list[str] = []
     if volume.system:
@@ -1579,6 +1687,14 @@ def summary(settings: Settings, *, fresh: bool = False) -> dict:
     managed = [v for v in mounted if _inside(Path(v.mountpoint or ""), settings.mount_root)]
     total = sum(v.size for v in volumes if not v.system and v.size)
     used = sum(v.used or 0 for v in volumes if not v.system)
+    chosen = library_drive_id(settings)
+    items = []
+    for v in volumes:
+        item = v.to_dict()
+        # 1.0.8: the drive the owner connected to the Aurora Library, by stable
+        # identity, so the card can show it and Vault and Chronicle use it first.
+        item["is_library"] = bool(chosen and v.stable_id == chosen)
+        items.append(item)
     return {
         # Kept in the payload for the interface, which labels the list rather
         # than choosing it: plug-in mass storage is the only rule there is.
@@ -1597,8 +1713,9 @@ def summary(settings: Settings, *, fresh: bool = False) -> dict:
         "mount_supported": platform_info.probe_mount_support()[0],
         "mount_reason": platform_info.probe_mount_support()[1],
         "demo_mode": settings.demo_mode,
+        "library_drive": chosen,
         "discovery": excluded_report(),
-        "volumes": [v.to_dict() for v in volumes],
+        "volumes": items,
     }
 
 
@@ -1647,11 +1764,12 @@ class AutoMounter:
     """Uses a detected plug-in drive as the Vault automatically.
 
     1.0.3: when a USB drive is plugged into the Pi, this watcher approves it as
-    read/write, mounts it if needed (or takes over a desktop mount under
-    /media, /run/media or /mnt), and repairs ownership so the service user can
-    read and write files. Only plug-in media is touched; a system device or an
-    internal disk is never mounted here. A failure is recorded and retried
-    after a delay rather than in a tight loop.
+    read/write, mounts it if needed, and repairs ownership so the service user
+    can read and write files. Only plug-in media is touched; a system device or
+    an internal disk is never mounted here. A failure is recorded and retried
+    after a delay rather than in a tight loop. 1.0.8: a drive the computer
+    desktop already mounted is left exactly where it is; the owner connects it
+    to the Aurora Library with one tap in Storage.
     """
 
     def __init__(self, settings: Settings, interval: float = 8.0):
@@ -1721,18 +1839,14 @@ class AutoMounter:
                     results.append({"stable_id": stable_id, "outcome": "mounted",
                                     "mountpoint": fresh.mountpoint})
                 elif not _inside(Path(fresh.mountpoint), settings.mount_root):
-                    access = probe_access(fresh, cache=False)
-                    if access.get("read") is not False and access.get("write") is not False:
-                        self._failed.pop(stable_id, None)
-                        results.append({"stable_id": stable_id, "outcome": "usable",
-                                        "mountpoint": fresh.mountpoint})
-                        continue
-                    # A desktop mount Aurora cannot use: take it over so the
-                    # helper can mount it with Aurora's ownership options.
-                    adopt(settings, stable_id, "system")
-                    fresh = find_volume(settings, stable_id, fresh=True)
-                    results.append({"stable_id": stable_id, "outcome": "adopted",
+                    # 1.0.8: a mount the computer desktop owns is left exactly
+                    # where it is. Aurora never unmounts or takes it over on
+                    # its own; the owner does that with one tap on “Use for
+                    # Aurora Library” in Storage.
+                    self._failed.pop(stable_id, None)
+                    results.append({"stable_id": stable_id, "outcome": "external",
                                     "mountpoint": fresh.mountpoint})
+                    continue
                 # Under Aurora's own mount root: confirm the service user can write.
                 if fresh.mountpoint and not fresh.read_only:
                     access = probe_access(fresh, cache=False)

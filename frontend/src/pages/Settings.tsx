@@ -612,7 +612,7 @@ export function Settings({
               <div className="setting-row">
                 <div className="info">
                   <strong>Drive names Aurora should use</strong>
-                  <span>Drive labels in order, separated by commas. The Vault, the Aurora Library and Chronicle uploads use the first connected drive with a matching name. Default: CHILLDRIVE.</span>
+                  <span>Drive labels in order, separated by commas. The Vault, the Aurora Library and Chronicle uploads use the first connected drive with a matching name, unless you pick a drive with “Use for Aurora Library” in Storage. Default: CHILLDRIVE.</span>
                 </div>
                 <input
                   aria-label="Drive names Aurora should use"

@@ -561,3 +561,30 @@ def test_drive_unplugged_mid_upload_stops_the_upload(client, connected_chilldriv
     )
     assert response.status_code == 409
     assert response.json()["error"]["code"] == "drive_disconnected"
+
+
+def test_the_drive_chosen_for_the_library_is_the_chronicle_upload_drive(
+    client, connected_chilldrive, monkeypatch
+):
+    settings = load_settings()
+    studio = _volume(settings, "STUDIO", "fs:STUDIO-0004")
+    chill = connected_chilldrive["volume"]
+    monkeypatch.setattr(storage, "discover", lambda *args, **kwargs: [chill, studio])
+    with db_mod.session(settings) as conn:
+        db_mod.set_setting(conn, "storage.library_drive", "fs:STUDIO-0004")
+
+    body = client.get(f"{BASE}/drives").json()
+    assert body["preferred"] == "vol:fs:STUDIO-0004"
+    assert [item["label"] for item in body["drives"]] == ["STUDIO", "CHILLDRIVE"]
+
+    data = b"goes to the chosen drive"
+    session = _start_upload(client, "picked.txt", data, idem="idem-picked")
+    assert session["driveId"] == "vol:fs:STUDIO-0004"
+    upload_id = session["uploadId"]
+    assert client.put(
+        f"{BASE}/uploads/{upload_id}/chunk", params={"offset": 0}, content=data
+    ).status_code == 200
+    commit = client.post(f"{BASE}/uploads/{upload_id}/commit").json()
+    assert commit["driveLabel"] == "STUDIO"
+    assert (settings.mount_root / "STUDIO" / "Chronicle" / "picked.txt").read_bytes() == data
+    assert not (connected_chilldrive["mount"] / "Chronicle" / "picked.txt").exists()

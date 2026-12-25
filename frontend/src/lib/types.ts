@@ -89,6 +89,7 @@ export type Volume = {
   capabilities: { mount?: boolean; unmount?: boolean; adopt?: boolean; eject?: boolean; reason?: string };
   access?: Partial<AccessInfo> | null;
   demo: boolean;
+  is_library?: boolean;
 };
 
 export type StorageSummary = {
@@ -96,6 +97,7 @@ export type StorageSummary = {
   approved: number;
   mounted: number;
   mounted_external?: number;
+  library_drive?: string;
   read_only?: number;
   scope?: string;
   capacity: number | null;

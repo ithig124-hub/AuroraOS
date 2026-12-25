@@ -79,6 +79,7 @@ export function Storage() {
       await api(path, { method: "POST", body });
       toast("success", success);
       void reload(true);
+      void roots.reload(true);
     } catch (err) {
       toast("error", "Action did not complete", err instanceof ApiError ? err.message : "Unexpected error.");
     } finally {
@@ -110,9 +111,10 @@ export function Storage() {
           <p className="eyebrow">System</p>
           <h1>Storage</h1>
           <p>
-            Plug in a USB drive or SD card: Aurora finds it and mounts it by itself, with no approve or
-            take-over step. If the system already mounted the drive, Aurora uses it where it is. Internal
-            disks never appear here, and Aurora never formats, repartitions or erases storage.
+            Plug in a USB drive or SD card: Aurora finds it and mounts it by itself. If the computer desktop
+            already mounted the drive (for example in the media folder), it appears here too: tap Use for
+            Aurora Library to make it the Vault and the Library. Internal disks never appear here, and
+            Aurora never formats, repartitions or erases storage.
           </p>
         </div>
         <div className="page-actions">
@@ -131,7 +133,7 @@ export function Storage() {
           {/** mount support */}
           {!data.mount_supported ? (
             <Callout tone="warn" title="Mounting is gated on this host">
-              {data.mount_reason || "The privileged helper is not available."} Discovery, approvals and the Vault still work. Install the allowlisted helper on the Orange Pi to mount volumes.
+              {data.mount_reason || "The privileged helper is not available."} Discovery and the Vault still work. Install the allowlisted helper on the Pi to mount volumes.
             </Callout>
           ) : null}
 
@@ -214,6 +216,15 @@ export function Storage() {
                 const mounted = Boolean(volume.mountpoint);
                 const mountRoot = (data.mount_root || "").replace(/\/+$/, "");
                 const managed = mounted && (volume.mountpoint === mountRoot || (volume.mountpoint || "").startsWith(`${mountRoot}/`));
+                const isLibrary = Boolean(volume.is_library || (data.library_drive && data.library_drive === volume.stable_id));
+                const readable = volume.access?.read !== false;
+                const writable = volume.access?.write !== false;
+                const usable = readable && (writable || Boolean(volume.read_only && managed));
+                const libraryKey = `library:${volume.stable_id}`;
+                // One tap connects a connected drive to the Aurora Library. A
+                // desktop mount is offered again when it is the chosen drive but
+                // the desktop has taken it back (unplug and plug-in again).
+                const canUseForLibrary = mounted && !volume.system && (!isLibrary || (!managed && !usable));
                 return (
                   <article className="glass device-card" data-state={volume.state} key={volume.stable_id}>
                     <div className="dev-head">
@@ -225,6 +236,7 @@ export function Storage() {
                           <Badge tone={stateTone(mounted ? (volume.read_only ? "read-only" : "mounted") : volume.state)} dot>
                             {mounted ? (volume.read_only ? "mounted · read-only" : "mounted") : volume.state}
                           </Badge>
+                          {isLibrary && mounted ? <Badge tone="accent">Aurora Library</Badge> : null}
                           {volume.system ? <Badge tone="info">system</Badge> : null}
                           {volume.demo ? <Badge tone="warn">demo</Badge> : null}
                         </div>
@@ -243,7 +255,7 @@ export function Storage() {
                       <div><span>Filesystem</span><b>{volume.fstype || "unknown"}{volume.fsver ? ` ${volume.fsver}` : ""}</b></div>
                       <div><span>Transport</span><b>{volume.transport || "unknown"}</b></div>
                       <div><span>Model</span><b title={volume.model}>{volume.model || "unavailable"}</b></div>
-                      <div><span>Free space</span><b>{volume.free === null ? "—" : bytes(volume.free)}</b></div>
+                      <div><span>Free space</span><b>{volume.free === null ? (mounted && !managed ? "after you connect" : "—") : bytes(volume.free)}</b></div>
                       <div><span>Mounted at</span><b title={volume.mountpoint ?? ""}>{volume.mountpoint ?? "not mounted"}</b></div>
                     </div>
 
@@ -259,7 +271,7 @@ export function Storage() {
 
                     {mounted && !managed ? (
                       <Callout>
-                        {volume.capabilities?.reason ?? "Mounted by the system. Aurora uses it where it is."}
+                        {volume.capabilities?.reason ?? "Mounted by the computer desktop. Aurora uses it where it is."}
                       </Callout>
                     ) : null}
 
@@ -286,6 +298,18 @@ export function Storage() {
                     ) : null}
 
                     <div className="dev-actions">
+                      {canUseForLibrary ? (
+                        <button
+                          className="btn btn-sm btn-primary"
+                          disabled={busy === libraryKey}
+                          title={managed
+                            ? "Use this drive as the Aurora Library and the Vault"
+                            : "Let Aurora manage this drive and use it for the Vault and the Aurora Library"}
+                          onClick={() => void run(libraryKey, `/storage/volumes/${encodeURIComponent(volume.stable_id)}/library`, undefined, `${volume.display_name} is now the Aurora Library`)}
+                        >
+                          {busy === libraryKey ? <Icon name="refresh" size={13} className="spin" /> : <Icon name="check" size={13} />} Use for Aurora Library
+                        </button>
+                      ) : null}
                       {!mounted && volume.capabilities?.mount ? (
                         <button
                           className="btn btn-sm btn-primary"

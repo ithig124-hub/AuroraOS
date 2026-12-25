@@ -116,16 +116,21 @@ def preferred_drive_names(settings: Settings) -> list[str]:
     return names
 
 
-def _order_preferred(drives: list[Root], names: list[str]) -> list[Root]:
-    """Put drives whose name matches Settings first, in the configured order.
+def _order_preferred(drives: list[Root], names: list[str], chosen: str = "") -> list[Root]:
+    """Put the owner's chosen drive first, then drives whose name is in Settings.
 
-    Other connected drives follow in discovery order, so every drive stays
-    selectable. The first drive is always marked preferred: it is what the
-    Vault opens on and what Chronicle uses when no drive id is sent.
+    ``chosen`` is the stable identity saved by “Use for Aurora Library” in
+    Storage. It wins over the name list, so a single tap moves the Vault, the
+    Aurora Library and Chronicle uploads to that drive at once. Other connected
+    drives follow in discovery order, so every drive stays selectable. The
+    first drive is always marked preferred: it is what the Vault opens on and
+    what Chronicle uses when no drive id is sent.
     """
     folded = [name.casefold() for name in names]
 
     def rank(root: Root) -> int:
+        if chosen and root.id == f"vol:{chosen}":
+            return -1
         label = (root.name or "").strip().casefold()
         try:
             return folded.index(label)
@@ -136,6 +141,23 @@ def _order_preferred(drives: list[Root], names: list[str]) -> list[Root]:
     if ordered:
         ordered[0].preferred = True
     return ordered
+
+
+def _drive_root_visible(root: Root) -> bool:
+    """Whether a mounted drive belongs in the Vault and Library list.
+
+    A drive the computer desktop mounted sits under /media/<user>, a folder
+    that normally belongs to the desktop user and is closed to Aurora's
+    service user. “Aurora cannot look inside the folder” is not “the drive is
+    not connected”: the kernel mount table proved it is mounted. Keep it
+    listed so the owner sees it and can connect it with one tap in Storage.
+    """
+    try:
+        if root.path.exists():
+            return True
+    except OSError:
+        pass
+    return storage.mounted_outside(str(root.path))
 
 
 def _drive_root_from_volume(settings: Settings, volume: storage.Volume) -> Root:
@@ -186,10 +208,12 @@ taken over. The local library stays as a fallback when no drive is connected.
         if not allowed:
             continue
         drive_roots.append(_drive_root_from_volume(settings, volume))
-    drive_roots = [root for root in drive_roots if root.path.exists()]
-    drive_roots = _order_preferred(drive_roots, preferred_drive_names(settings))
+    drive_roots = [root for root in drive_roots if _drive_root_visible(root)]
+    drive_roots = _order_preferred(
+        drive_roots, preferred_drive_names(settings), storage.library_drive_id(settings)
+    )
     result = [*drive_roots, library]
-    return [root for root in result if root.path.exists()]
+    return [root for root in result if _drive_root_visible(root)]
 
 
 def drive_roots(settings: Settings) -> list[Root]:
@@ -219,6 +243,19 @@ def get_root(settings: Settings, root_id: str) -> Root:
 
 def resolve(settings: Settings, root_id: str, rel: str | None, *, must_exist: bool = False) -> tuple[Root, Path]:
     root = get_root(settings, root_id)
+    try:
+        # The folder itself may be closed to Aurora's service user (a desktop
+        # mount under /media/<user>). Say what to do instead of “does not exist”.
+        os.stat(root.path)
+    except PermissionError:
+        raise FileError(
+            "permission_denied",
+            "The computer desktop mounted this drive in a folder Aurora is not allowed to open. "
+            "In Storage, tap Use for Aurora Library to let Aurora manage the drive.",
+            403,
+        ) from None
+    except OSError:
+        pass
     try:
         # The root itself was already checked when it was registered, so every
         # path inside it is allowed. This is what lets a library or a USB drive
@@ -1060,7 +1097,8 @@ def upload(settings: Settings, root_id: str, rel: str, filename: str, stream, ac
         raise FileError(
             "permission_denied",
             f"Aurora is not allowed to write inside {root.name}. "
-            "Fix write access for this drive in Storage, then try again.",
+            "This drive is read-only for Aurora. In Storage, tap Use for Aurora Library to let "
+            "Aurora manage the drive, then try again.",
             403,
         ) from None
     except OSError as exc:

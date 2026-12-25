@@ -91,13 +91,14 @@ Fields that a sensor does not expose are `null` and listed in
 | GET | `/storage/policy` | Stored device records and auto-mount candidates |
 | POST | `/storage/devices/{stable_id}/approve` | Kept for older clients; 1.0.7 has no approval step (read-only, label and role are still stored) |
 | POST | `/storage/volumes/{stable_id}/mount` | Validated mount; helper re-reads identity. No approval record is needed; a drive already mounted by the system is used where it is |
-| POST | `/storage/volumes/{stable_id}/adopt` | Internal recovery used by the watcher when a system mount is not usable: release it under `/media`, `/run/media` or `/mnt`, then mount under Aurora's mount root |
+| POST | `/storage/volumes/{stable_id}/library` | One tap: make this connected drive the Aurora Library and the Vault. Uses a desktop mount where it is when Aurora can read and write it; otherwise releases the desktop mount and mounts the drive under Aurora's mount root, then repairs ownership. Refuses internal disks and a busy desktop mount |
+| POST | `/storage/volumes/{stable_id}/adopt` | Internal recovery used by `/library`: release a mount under `/media`, `/run/media` or `/mnt`, then mount under Aurora's mount root. Never called by the watcher on its own |
 | POST | `/storage/volumes/{stable_id}/unmount` | Graceful unmount; busy is refused |
 | POST | `/storage/volumes/{stable_id}/eject` | Only when supported and unmounted |
 | POST | `/storage/volumes/{stable_id}/access` | `{"read_only": false}` — change the mode, remounting the drive to match |
 | POST | `/storage/volumes/{stable_id}/grant-access` | `{"recursive": false}` — give the service user ownership of a mounted drive (ext4/xfs/btrfs/f2fs) |
 
-A detected plug-in drive (removable, hotplug, USB or SD transport) is mounted read/write automatically by a background watcher, with no approval or take-over step; a mounted drive keeps its row in SQLite because the helper re-reads it before every mount. A drive the system already mounted is used where it is and listed as `mounted`. An ownership repair runs by itself when the service user cannot write to a mounted drive. `unmount` and `eject` tell the watcher to leave that drive alone until it is unplugged or mounted again. Internal disks and system devices are never mounted. The older policy body is still accepted:
+`GET /storage` also returns `library_drive` (the stable id chosen with `/library`, empty when none) and `is_library` on each volume. A detected plug-in drive (removable, hotplug, USB or SD transport) is mounted read/write automatically by a background watcher, with no approval or take-over step; a mounted drive keeps its row in SQLite because the helper re-reads it before every mount. A drive the system already mounted is used where it is and listed as `mounted`; the watcher leaves such a mount alone. An ownership repair runs by itself when the service user cannot write to a drive under Aurora's mount root. `unmount` and `eject` are offered only for mounts under Aurora's mount root and tell the watcher to leave that drive alone until it is unplugged or mounted again. Internal disks and system devices are never mounted. The older policy body is still accepted:
 
 ```json
 { "approved": true, "auto_mount": true, "read_only": false, "label": "Studio SSD", "role": "media" }
@@ -118,7 +119,7 @@ formatted on another machine can arrive owned by a uid that is not Aurora's.
     "checked": true, "read": true, "write": false,
     "owner": "pi (1000) : pi (1000)", "mode": "0755",
     "service_user": "aurora (998)", "path": "/mnt/aurora/drives/SERIOUSDRIV",
-    "reason": "Aurora can read this drive but not write to its top folder: ... Use “Fix write access” to give Aurora ownership of the drive's folders."
+    "reason": "Aurora can read this drive but not write to its top folder: ... This drive is read-only for Aurora. Use for Aurora Library lets Aurora manage it and give Aurora ownership of the drive's folders."
   }
 }
 ```

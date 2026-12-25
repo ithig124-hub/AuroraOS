@@ -49,11 +49,13 @@
 
 - Storage actions re-check policy on the server: approved, supported
   filesystem, not a system device, stable identity, inside the mount root.
-- Taking over a desktop mount is the one asymmetric rule: the helper may
-  unmount a path under `/media`, `/run/media` or `/mnt` (never a root itself,
-  never a system path) so the volume can then be mounted under Aurora's own
-  mount root. Aurora never mounts into those roots, and the release is never
-  forced: a busy volume is left exactly as it was.
+- Taking over a desktop mount happens only on the owner's tap: the
+  `/storage/volumes/{stable_id}/library` action (Use for Aurora Library) lets
+  the helper unmount a path under `/media`, `/run/media` or `/mnt` (never a
+  root itself, never a system path) so the volume can then be mounted under
+  Aurora's own mount root. The background watcher never unmounts or takes over
+  a mount the desktop owns. Aurora never mounts into those roots, and the
+  release is never forced: a busy volume is left exactly as it was.
 - App Garden accepts only catalogue ids and five fixed action names. The helper
   has its own package/unit allowlists, and `tests/test_apps_catalogue.py` fails
   if the catalogue and those lists drift apart in either direction — so a
@@ -77,10 +79,14 @@ Use this when testing a new board or drive:
       setting widens that.
 - [ ] Connect a supported USB drive: Aurora records its stable identity and
       mounts it read/write under its mount root by itself (no approval step).
-- [ ] Drive the desktop already mounted under `/media`: listed as `mounted`
-      and used where it is. When Aurora cannot write to that mount, the
-      watcher releases it (a busy volume is refused, never force-unmounted)
-      and mounts it under Aurora's own mount root.
+- [ ] Drive the desktop already mounted under `/media/<user>/<label>`: listed
+      in Storage, the Vault and the Chronicle drive list even when the folder
+      is closed to the `aurora` user, with **Use for Aurora Library** on its
+      card. Tapping it uses the mount where it is when Aurora can read and
+      write it; otherwise Aurora releases the desktop mount (a busy volume is
+      refused, never force-unmounted), mounts the drive under its own mount
+      root, repairs ownership, and the Vault and Chronicle use it at once. A
+      desktop mount has no Unmount button and the watcher leaves it alone.
 - [ ] NTFS drive: mounts with `ntfs3` or `ntfs-3g` when the in-kernel `ntfs`
       driver is absent, instead of failing with an unknown-filesystem error.
 - [ ] Mount the exact drive (by hand, or let the watcher do it); verify the
