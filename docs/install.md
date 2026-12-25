@@ -170,6 +170,14 @@ its stable identity in SQLite along with:
 | `unmounted` | approved and connected, waiting for a click |
 | `mounted` / `read-only` | mounted under the mount root, writable or not |
 | `mounted-external` | a desktop or an fstab entry mounted it elsewhere |
+
+A drive the kernel already has mounted under `/mnt/aurora/drives` is Aurora's own
+mount: it is listed as `mounted` (or `read-only`), and pressing Mount adopts it
+(rechecks identity and approval, tests read/write, records the mount and
+notifies) instead of refusing with "already mounted". Discovery reads
+`/proc/self/mountinfo` as well as `lsblk`, because a mount the kernel has can be
+missing from `lsblk` (for example a FUSE exFAT mount), and the API and the
+helper run in the same host mount namespace so they always agree.
 | `unformatted`, `unsupported`, `system` | never mounted, with the reason shown |
 | `ambiguous` | no stable identity, so Aurora will not mount it |
 
@@ -236,9 +244,10 @@ ls -lah /mnt/aurora/drives/CHILLDRIVE
 sudo umount /mnt/aurora/drives/CHILLDRIVE
 ```
 
-Read-only (`ro`) for the first look, and unmounted again before you approve it
-in Aurora — a drive mounted by hand is exactly the `mounted-external` case, and
-Aurora will not take it over until it is released. If `umount` reports the
+Read-only (`ro`) for the first look. Mounting by hand under `/mnt/aurora/drives`
+puts the drive inside Aurora's own mount root, so Aurora adopts the mount as
+its own; mounting it under `/media`, `/run/media` or anywhere else is the
+`mounted-external` case, and Aurora will not take it over until it is released. If `umount` reports the
 drive is busy, find the user with `sudo fuser -vm /mnt/aurora/drives/CHILLDRIVE`
 and close it. Never run `mkfs`, `fdisk`, `parted` or a repair tool on a drive
 that holds data you want.

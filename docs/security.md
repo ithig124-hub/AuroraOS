@@ -20,7 +20,7 @@
 | Malicious/ambiguous USB device | Never auto-mounted unless the exact stable identity was approved. Unformatted/unsupported devices are labelled and left alone. No format/repartition/erase/repair code exists. |
 | Drive swap between approval and mount | Helper re-reads identity, device path, size and mount state immediately before acting; mismatch aborts. |
 | Busy volume | Graceful unmount; `EBUSY` becomes a clear refusal. No force-unmount by default. |
-| A mount that nothing else can see | The helper unit deliberately omits the sandbox options that hand a service its own mount namespace (`ProtectSystem=`, `ProtectHome=`, `PrivateTmp=`, `ProtectKernelTunables=`, `ProtectControlGroups=`). systemd attaches such a namespace to the host as a slave, so mounts made inside it never propagate back out. Aurora also re-reads the kernel after every mount and refuses to report success if the mount point is not there, and the helper reads mount state from `/proc/self/mountinfo` to refuse a device the kernel already has mounted. |
+| A mount that nothing else can see | Both units run in the host mount namespace: they omit every option that hands a service its own (`ProtectSystem=`, `ProtectHome=`, `PrivateTmp=`, `ProtectKernelTunables=`, `ProtectKernelModules=`, `ProtectControlGroups=`, `ReadWritePaths=`, `BindPaths=`). 1.0.5 and earlier left `ProtectKernelModules=yes` in the helper unit, which systemd implements with a private mount namespace: the helper's mount was real only inside the helper, so Storage said "unmounted" and the next attempt said "already mounted". The helper's self-check compares its namespace with PID 1 (`CAP_SYS_PTRACE` is in its bounding set only for that ptrace-checked read) and refuses to mount when they differ. The API also re-reads the kernel after every mount, reconciles `lsblk` with `/proc/self/mountinfo`, adopts a device already mounted under `/mnt/aurora/drives`, and refuses any mount outside its own root. |
 | Interrupted upload / transfer | Uploads write to a hidden partial file and are atomically renamed; failures clean up the partial file. Jobs persist and report partial/failed state. |
 | Backup restore destroying newer files | Restore preview lists intended paths, issues a short-lived confirmation token, verifies SHA-256 and extracts to a new timestamped folder. |
 | Malicious archive | Restore validates member paths and refuses traversal/absolute links. |
@@ -93,11 +93,14 @@ Use this when testing a new board or drive:
       upload with a bare permission error. Pressing **Allow writes** remounts;
       **Fix write access** chowns the mount point (and, optionally, its tree).
       After a repair, an upload into two or three existing folders succeeds.
-- [ ] The API service is not hiding late mounts:
-      `systemctl show -p ProtectSystem --value aurora-api` prints `full`, and
-      `ReadWritePaths` does not contain `/mnt/aurora/drives`. `strict` plus that
-      path makes the mount root a private bind, and a bind does not include a
-      drive mounted after startup.
+- [ ] The API and the helper share the host mount namespace:
+      `systemctl show -p ProtectSystem -p PrivateTmp -p ProtectKernelModules --value aurora-api aurora-helper`
+      reports `off`, and `systemctl show -p DropInPaths --value aurora-api aurora-helper`
+      names no mount-namespacing drop-in. A namespaced helper mounts a drive
+      nothing else can see; a namespaced API (or a `ReadWritePaths` bind) does
+      not see a drive mounted after it started.
+- [ ] `sudo /usr/lib/aurora/aurora-helper self-test` prints
+      `mount namespace: host (shared with PID 1)`.
 - [ ] The helper has no mount namespace of its own:
       `systemctl cat aurora-helper | grep -E '^[[:space:]]*(Protect(System|Home|KernelTunables|ControlGroups)|Private(Mounts|Tmp))='`
       prints nothing (comments that name those directives do not count). If it

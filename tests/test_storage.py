@@ -613,3 +613,169 @@ def test_auto_mounter_prepares_a_plugged_in_usb_drive_for_the_vault(admin, monke
     assert row["approved"] == 1 and row["auto_mount"] == 1 and row["read_only"] == 0
     assert storage.is_plug_in(usb) is True
     assert storage.is_plug_in(internal) is False
+
+
+# ---------------------------------------------------------------------------
+# 1.0.6: the kernel mount table is the truth (the Pi "already mounted" bug)
+# ---------------------------------------------------------------------------
+
+def test_discovery_uses_the_kernel_mount_table_when_lsblk_misses_a_mount(admin, monkeypatch):
+    """The Pi bug: lsblk said unmounted while the kernel had the drive mounted.
+
+    The helper read /proc/self/mountinfo and refused the next mount with
+    already_mounted; discovery read lsblk's MOUNTPOINTS, which was empty (a FUSE
+    exfat mount carries an anonymous device number there). The kernel table is
+    reconciled with lsblk, so a mount the helper can see is always shown.
+    """
+    settings = dataclasses.replace(load_settings(), demo_mode=False)
+    ensure_directories(settings)
+    managed = settings.mount_root / "CHILLDRIVE"
+    nodes = [
+        {"name": "sda", "type": "disk", "path": "/dev/sda", "size": 30_000_000_000,
+         "tran": "usb", "rm": True,
+         "children": [
+             {"name": "sda1", "type": "part", "path": "/dev/sda1", "uuid": "CHILL-UUID",
+              "fstype": "exfat", "fsver": "1.0", "label": "CHILLDRIVE",
+              "size": 30_000_000_000, "mountpoints": [None]}
+         ]},
+    ]
+    mounts = [{
+        "mountpoint": str(managed), "root": "/", "devno": "0:52", "fstype": "fuse.exfat",
+        "source": "/dev/sda1", "read_only": False,
+    }]
+    monkeypatch.setattr(storage, "_lsblk", lambda: copy.deepcopy(nodes))
+    monkeypatch.setattr(storage, "_root_device_names", lambda: set())
+    monkeypatch.setattr(storage, "_kernel_mounts", lambda: copy.deepcopy(mounts))
+    monkeypatch.setattr(storage, "_device_devno", lambda name: "")
+    monkeypatch.setattr(storage.platform_info, "helper_available", lambda: True)
+    monkeypatch.setattr(storage.sys, "platform", "linux")
+    monkeypatch.setattr(storage, "_disk_usage", lambda path: (100, 200))
+    monkeypatch.setattr(
+        storage, "probe_access",
+        lambda volume, cache=True: {"checked": True, "read": True, "write": True, "reason": ""},
+    )
+
+    volumes = storage.discover(settings, include_demo=False, fresh=True)
+    stick = next(volume for volume in volumes if volume.name == "sda1")
+    assert stick.mountpoint == str(managed)
+    assert stick.state == "mounted"
+    assert stick.capabilities["unmount"] is True
+    summary = storage.summary(settings, fresh=True)
+    assert summary["mounted"] == 1
+
+    # A device mounted by a kernel driver matches on its major:minor too.
+    mounts[0].update(devno="8:1", fstype="exfat")
+    monkeypatch.setattr(storage, "_device_devno", lambda name: "8:1" if name == "sda1" else "")
+    volumes = storage.discover(settings, include_demo=False, fresh=True)
+    assert next(volume for volume in volumes if volume.name == "sda1").state == "mounted"
+
+
+def test_discovery_shows_a_kernel_mount_outside_the_root_as_external(admin, monkeypatch):
+    settings = dataclasses.replace(load_settings(), demo_mode=False)
+    ensure_directories(settings)
+    nodes = [
+        {"name": "sda", "type": "disk", "path": "/dev/sda", "size": 30, "tran": "usb", "rm": True,
+         "children": [
+             {"name": "sda1", "type": "part", "path": "/dev/sda1", "uuid": "STICK-UUID",
+              "fstype": "exfat", "label": "STICK", "size": 30, "mountpoints": [None]}
+         ]},
+    ]
+    mounts = [{
+        "mountpoint": "/media/pi/STICK", "root": "/", "devno": "8:1", "fstype": "exfat",
+        "source": "/dev/sda1", "read_only": True,
+    }]
+    monkeypatch.setattr(storage, "_lsblk", lambda: copy.deepcopy(nodes))
+    monkeypatch.setattr(storage, "_root_device_names", lambda: set())
+    monkeypatch.setattr(storage, "_kernel_mounts", lambda: copy.deepcopy(mounts))
+    monkeypatch.setattr(storage, "_device_devno", lambda name: "")
+    monkeypatch.setattr(storage.platform_info, "helper_available", lambda: True)
+    monkeypatch.setattr(storage.sys, "platform", "linux")
+
+    volumes = storage.discover(settings, include_demo=False, fresh=True)
+    stick = next(volume for volume in volumes if volume.name == "sda1")
+    assert stick.mountpoint == "/media/pi/STICK"
+    assert stick.read_only is True
+    assert stick.state == "mounted-external"
+
+
+def test_mount_adopts_a_drive_already_mounted_under_the_aurora_root(admin, monkeypatch):
+    """An existing Aurora mount is success: record it, check it, notify."""
+    settings = dataclasses.replace(load_settings(), demo_mode=False)
+    ensure_directories(settings)
+    point = settings.mount_root / "CHILLDRIVE"
+    point.mkdir(parents=True, exist_ok=True)
+
+    def fake_discover(*_args, **_kwargs):
+        return [storage.Volume(
+            stable_id="fs:CHILL", name="sda1", device="/dev/sda1", label="CHILLDRIVE",
+            fstype="exfat", size=1, approved=True, mountpoint=str(point),
+        )]
+
+    def fake_helper(*_args, **_kwargs):
+        raise AssertionError("the helper was asked to mount a drive that is already mounted")
+
+    monkeypatch.setattr(storage, "discover", fake_discover)
+    monkeypatch.setattr(storage, "_helper_call", fake_helper)
+    monkeypatch.setattr(storage.platform_info, "probe_mount_support", lambda: (True, ""))
+    monkeypatch.setattr(
+        storage, "probe_access",
+        lambda volume, cache=True: {"checked": True, "read": True, "write": True, "reason": ""},
+    )
+    with db.session(settings) as conn:
+        conn.execute(
+            "INSERT INTO volumes(stable_id, first_seen, last_seen) VALUES (?,?,?)",
+            ("fs:CHILL", db.utcnow(), db.utcnow()),
+        )
+
+    volume = storage.mount(settings, "fs:CHILL", "tester")
+    assert volume["mountpoint"] == str(point)
+    with db.session(settings) as conn:
+        row = conn.execute(
+            "SELECT last_mount FROM volumes WHERE stable_id = ?", ("fs:CHILL",)
+        ).fetchone()
+    assert row["last_mount"]
+
+
+def test_an_already_mounted_reply_is_adopted_when_the_mount_is_visible(admin, monkeypatch):
+    """An older helper's already_mounted reply must not block a usable mount."""
+    settings = dataclasses.replace(load_settings(), demo_mode=False)
+    ensure_directories(settings)
+    point = settings.mount_root / "CHILLDRIVE"
+    point.mkdir(parents=True, exist_ok=True)
+    state = {"mountpoint": None}
+
+    def fake_discover(*_args, **_kwargs):
+        return [storage.Volume(
+            stable_id="fs:CHILL", name="sda1", device="/dev/sda1", label="CHILLDRIVE",
+            fstype="exfat", size=1, approved=True, mountpoint=state["mountpoint"],
+        )]
+
+    def fake_helper(_settings, payload, timeout=20.0):
+        assert payload["action"] == "storage.mount"
+        state["mountpoint"] = str(point)
+        return {
+            "ok": False,
+            "error": {"code": "already_mounted", "message": f"The device is already mounted at {point}."},
+        }
+
+    monkeypatch.setattr(storage, "discover", fake_discover)
+    monkeypatch.setattr(storage, "_helper_call", fake_helper)
+    monkeypatch.setattr(storage, "_sibling_names", lambda *_a, **_k: set())
+    monkeypatch.setattr(storage.platform_info, "probe_mount_support", lambda: (True, ""))
+    monkeypatch.setattr(
+        storage, "probe_access",
+        lambda volume, cache=True: {"checked": True, "read": True, "write": True, "reason": ""},
+    )
+    with db.session(settings) as conn:
+        conn.execute(
+            "INSERT INTO volumes(stable_id, first_seen, last_seen) VALUES (?,?,?)",
+            ("fs:CHILL", db.utcnow(), db.utcnow()),
+        )
+
+    volume = storage.mount(settings, "fs:CHILL", "tester")
+    assert volume["mountpoint"] == str(point)
+    with db.session(settings) as conn:
+        row = conn.execute(
+            "SELECT last_mount FROM volumes WHERE stable_id = ?", ("fs:CHILL",)
+        ).fetchone()
+    assert row["last_mount"]

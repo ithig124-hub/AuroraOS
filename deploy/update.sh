@@ -23,6 +23,7 @@ DATA_DIR="${AURORA_DATA_DIR:-/var/lib/aurora}"
 HELPER_DIR="${AURORA_HELPER_DIR:-/usr/lib/aurora}"
 UNIT_DIR="${AURORA_UNIT_DIR:-/etc/systemd/system}"
 DROPIN_DIR="$UNIT_DIR/aurora-helper.service.d"
+API_DROPIN_DIR="$UNIT_DIR/aurora-api.service.d"
 # deploy/https.sh puts the API on loopback and nginx on 443. That drop-in is
 # legitimate (it is not about mount namespaces), and an update has to keep
 # working behind it: the health check below still uses 127.0.0.1, and the
@@ -119,20 +120,24 @@ fi
 # drop-in in *.service.d overrides nothing and adds to it, so one line there
 # silently restores "mounted but unreachable". The unit file then still looks
 # correct, which is why this is checked separately.
-FORBIDDEN='ProtectSystem|ProtectHome|PrivateTmp|ProtectKernelTunables|ProtectControlGroups'
+FORBIDDEN='ProtectSystem|ProtectHome|PrivateTmp|ProtectKernelTunables|ProtectKernelModules|ProtectControlGroups|PrivateMounts|MountFlags|ReadWritePaths|ReadOnlyPaths|InaccessiblePaths|BindPaths|BindReadOnlyPaths|TemporaryFileSystem|PrivateDevices'
 dropin_hits() {
-  [ -d "$DROPIN_DIR" ] || return 0
-  grep -rHsE "^[[:space:]]*($FORBIDDEN)[[:space:]]*=" "$DROPIN_DIR" 2>/dev/null || true
+  local dir
+  for dir in "$DROPIN_DIR" "$API_DROPIN_DIR"; do
+    [ -d "$dir" ] || continue
+    grep -rHsE "^[[:space:]]*($FORBIDDEN)[[:space:]]*=" "$dir" 2>/dev/null || true
+  done
 }
 
 HITS="$(dropin_hits || true)"
 if [ -n "$HITS" ]; then
-  warn "A systemd drop-in is re-enabling mount-namespace sandboxing for the helper:"
+  warn "A systemd drop-in is re-enabling mount-namespace sandboxing for the helper or the API:"
   printf '    %s\n' "$HITS"
-  warn "Those options give the helper a private mount namespace, so a drive it mounts is"
-  warn "invisible to the API and the Vault while the kernel keeps it mounted. Delete the"
-  warn "drop-in (sudo rm -rf $DROPIN_DIR), then: sudo systemctl daemon-reload"
-  [ "$CHECK_ONLY" -eq 0 ] && fail "Refusing to install over a sandboxed helper: the mount would never be visible. Remove $DROPIN_DIR and run this again."
+  warn "Those options give the service a private mount namespace, so a drive the helper mounts"
+  warn "is invisible to the API and the Vault while the kernel keeps it mounted. Delete the"
+  warn "offending line or drop-in (for the helper: sudo rm -rf $DROPIN_DIR), then:"
+  warn "  sudo systemctl daemon-reload"
+  [ "$CHECK_ONLY" -eq 0 ] && fail "Refusing to install over a sandboxed helper or API: the mount would never be visible. Remove the drop-in option and run this again."
 fi
 
 # --- what the install is actually made of -----------------------------------

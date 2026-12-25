@@ -26,18 +26,22 @@ RestartSec=5
 
 # The helper must be able to mount filesystems and manage allowlisted units.
 # It never accepts shell strings; every operation is validated in policy.py.
-CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_CHOWN CAP_FOWNER CAP_SETUID CAP_SETGID CAP_KILL CAP_NET_ADMIN
+# CAP_SYS_PTRACE is present only so the self-check can read /proc/1/ns/mnt
+# (PID 1 is not dumpable, and that readlink is ptrace-checked); without it the
+# check cannot tell the host mount namespace from a private one.
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_CHOWN CAP_FOWNER CAP_SETUID CAP_SETGID CAP_KILL CAP_NET_ADMIN CAP_SYS_PTRACE
 # Deliberately absent: ProtectSystem=, ProtectHome=, PrivateTmp=,
-# ProtectKernelTunables= and ProtectControlGroups=. Every one of them gives the
-# unit its own mount namespace, which systemd attaches to the host as a slave:
-# mounts created inside it never propagate back out. A drive the helper mounted
-# would then be invisible to the API and to the Vault while the kernel kept it
-# mounted, so the mount would report success and fail verification, and the
-# next attempt would refuse the same drive with "Mount target contains data" —
-# the drive's own contents, seen through the helper's private mount.
+# ProtectKernelTunables=, ProtectControlGroups=, ProtectKernelModules= and
+# PrivateMounts=. Every one of them gives the unit its own mount namespace,
+# which systemd attaches to the host as a slave: mounts created inside it never
+# propagate back out. A drive the helper mounted would then be invisible to the
+# API and to the Vault while the helper's own mountinfo showed it mounted — so
+# the mount reported success and every later attempt said "already mounted at
+# /mnt/aurora/drives/CHILLDRIVE" while Storage showed "unmounted". 1.0.5 and
+# earlier shipped ProtectKernelModules=yes here, which causes exactly that.
+# Module loading is still blocked: CAP_SYS_MODULE is not in the bounding set.
 # The boundary here is the operation allowlist in policy.py: no shell, no
 # caller-supplied paths or options, and the restrictions below.
-ProtectKernelModules=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 RestrictNamespaces=yes
 LockPersonality=yes

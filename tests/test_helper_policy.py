@@ -178,6 +178,17 @@ def test_device_mountpoint_finds_the_mount(monkeypatch):
     assert policy._device_mountpoint("/dev/mmcblk0p1") is None
 
 
+def test_device_mountpoint_prefers_a_mount_under_the_aurora_root(ctx, monkeypatch):
+    """When a device is mounted twice, the Aurora-owned mount is the one adopted."""
+    managed = str(ctx.mount_root / "CHILLDRIVE")
+    monkeypatch.setattr(
+        policy, "_list_mounts",
+        lambda: [("/media/pi/CHILLDRIVE", "/dev/sda1"), (managed, "/dev/sda1")],
+    )
+    assert policy._device_mountpoint("/dev/sda1", prefer_root=ctx.mount_root) == managed
+    assert policy._device_mountpoint("/dev/sda1") == "/media/pi/CHILLDRIVE"
+
+
 def test_system_device_guard_recognises_the_running_system(monkeypatch):
     monkeypatch.setattr(policy, "_list_mounts", lambda: policy._parse_mountinfo(MOUNTINFO))
     assert policy._is_system_device("/dev/mmcblk0p1") is True
@@ -199,10 +210,13 @@ def test_mount_refuses_a_device_that_is_already_mounted(ctx, monkeypatch):
 
     This is the guard that lets Aurora explain itself: without it the helper
     walks on and reports the volume's own contents as "mount target contains
-    data", which reads like a problem with the mount point.
+    data", which reads like a problem with the mount point. Only a mount under
+    Aurora's own mount root is adopted (see the next test); a desktop or hand
+    mount somewhere else is still refused.
     """
     ctx.data_dir.mkdir(parents=True, exist_ok=True)
     _approve(ctx, "fs:TEST")
+    monkeypatch.setattr(policy, "mount_namespace_private", lambda: False)
     monkeypatch.setattr(policy, "_list_mounts", lambda: [("/media/pi/STICK", "/dev/sdz1")])
     request = {
         "protocol": 1,
@@ -221,6 +235,60 @@ def test_mount_refuses_a_device_that_is_already_mounted(ctx, monkeypatch):
     assert "/media/pi/STICK" in exc.value.message
 
 
+def test_mount_adopts_a_device_already_mounted_under_the_aurora_root(ctx, monkeypatch):
+    """A mount Aurora already owns is success, not "already mounted".
+
+    This is the real Pi failure: the drive was mounted at
+    /mnt/aurora/drives/CHILLDRIVE, the helper saw it in its own mountinfo and
+    refused every attempt with already_mounted, while the API never saw the
+    mount and showed the drive as unmounted. Adopting it checks identity and
+    approval again, sees the mount is readable, and reports success.
+    """
+    ctx.data_dir.mkdir(parents=True, exist_ok=True)
+    _approve(ctx, "fs:TEST")
+    managed = ctx.mount_root / "TEST"
+    managed.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(policy, "mount_namespace_private", lambda: False)
+    monkeypatch.setattr(policy, "_list_mounts", lambda: [(str(managed), "/dev/sdz1")])
+    monkeypatch.setattr(
+        policy, "_mount_entry",
+        lambda target: {"mountpoint": str(managed), "read_only": False},
+    )
+    monkeypatch.setattr(policy, "_device_present", lambda device: True)
+    monkeypatch.setattr(policy, "_blkid", lambda device: {"UUID": "TEST", "TYPE": "ext4"})
+    calls: list[list[str]] = []
+    monkeypatch.setattr(policy, "_run", lambda argv, timeout=60: calls.append(argv))
+
+    result = policy.handle(ctx, _mount_request(ctx), peer="test")
+    assert result["mounted"] is True
+    assert result["adopted"] is True
+    assert result["target"] == str(managed)
+    assert result["read_only"] is False
+    assert calls == [], "the helper tried to mount an already-mounted device"
+
+
+def test_adoption_still_rechecks_identity_and_approval(ctx, monkeypatch):
+    ctx.data_dir.mkdir(parents=True, exist_ok=True)
+    managed = ctx.mount_root / "TEST"
+    managed.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(policy, "mount_namespace_private", lambda: False)
+    monkeypatch.setattr(policy, "_list_mounts", lambda: [(str(managed), "/dev/sdz1")])
+    monkeypatch.setattr(policy, "_device_present", lambda device: True)
+    monkeypatch.setattr(policy, "_blkid", lambda device: {"UUID": "OTHER", "TYPE": "ext4"})
+    monkeypatch.setattr(policy, "_run", lambda argv, timeout=60: pytest.fail("mount was attempted"))
+
+    # Not approved: refused before adoption.
+    with pytest.raises(policy.HelperError) as exc:
+        policy.handle(ctx, _mount_request(ctx))
+    assert exc.value.code == "not_approved"
+
+    # Approved, but the device is no longer the approved one: refused.
+    _approve(ctx, "fs:TEST")
+    with pytest.raises(policy.HelperError) as exc:
+        policy.handle(ctx, _mount_request(ctx))
+    assert exc.value.code == "identity_changed"
+
+
 def test_the_installed_helper_unit_keeps_mounts_visible():
     """The helper must run in the host mount namespace.
 
@@ -237,11 +305,16 @@ def test_the_installed_helper_unit_keeps_mounts_visible():
         "PrivateTmp",
         "PrivateMounts",
         "ProtectKernelTunables",
+        "ProtectKernelModules",
         "ProtectControlGroups",
         "BindPaths",
+        "BindReadOnlyPaths",
         "ReadOnlyPaths",
+        "ReadWritePaths",
         "InaccessiblePaths",
         "TemporaryFileSystem",
+        "PrivateDevices",
+        "MountFlags",
     }
     directives = {
         line.split("=", 1)[0].strip()
@@ -252,6 +325,14 @@ def test_the_installed_helper_unit_keeps_mounts_visible():
     # The operation allowlist is the real boundary, so it must stay enforced.
     assert "CapabilityBoundingSet" in directives
     assert "RestrictAddressFamilies" in directives
+    # Reading PID 1's mount namespace is ptrace-checked, so the early guard
+    # needs CAP_SYS_PTRACE; without it a namespaced helper could not tell.
+    capabilities = ""
+    for line in unit.splitlines():
+        if line.strip().startswith("CapabilityBoundingSet="):
+            capabilities = line.split("=", 1)[1]
+    assert "CAP_SYS_PTRACE" in capabilities.split()
+    assert "CAP_SYS_ADMIN" in capabilities.split()
 
 
 def test_namespace_detection_fails_open_when_procfs_is_missing(monkeypatch):
@@ -312,7 +393,7 @@ def test_an_invisible_mount_is_undone_instead_of_stranding_the_drive(ctx, monkey
     monkeypatch.setattr(policy, "mount_namespace_private", lambda: False)
     monkeypatch.setattr(policy, "_db_approved", lambda *_: True)
     monkeypatch.setattr(policy, "_is_system_device", lambda device: False)
-    monkeypatch.setattr(policy, "_device_mountpoint", lambda device: None)
+    monkeypatch.setattr(policy, "_device_mountpoint", lambda device, prefer_root=None: None)
     monkeypatch.setattr(policy, "_device_present", lambda device: True)
     monkeypatch.setattr(policy, "_blkid", lambda device: {"UUID": "TEST", "TYPE": "ext4"})
     monkeypatch.setattr(policy, "_list_mounts", lambda: [])
@@ -355,7 +436,7 @@ def test_a_read_only_mount_is_readable_by_the_service(ctx, monkeypatch):
     monkeypatch.setattr(policy, "mount_namespace_private", lambda: False)
     monkeypatch.setattr(policy, "_db_approved", lambda *_: True)
     monkeypatch.setattr(policy, "_is_system_device", lambda device: False)
-    monkeypatch.setattr(policy, "_device_mountpoint", lambda device: None)
+    monkeypatch.setattr(policy, "_device_mountpoint", lambda device, prefer_root=None: None)
     monkeypatch.setattr(policy, "_device_present", lambda device: True)
     monkeypatch.setattr(policy, "_blkid", lambda device: {"UUID": "TEST", "TYPE": "exfat"})
 
@@ -445,28 +526,30 @@ def test_ownership_repair_stops_at_the_limit_and_says_so(tmp_path, monkeypatch):
     assert truncated is True, "a partial repair must never look complete"
 
 
-def test_the_api_unit_does_not_hide_the_mount_root_behind_a_private_bind():
-    """A late mount must reach the API, not land in a private bind copy.
+def test_the_api_unit_shares_the_host_mount_namespace_with_the_helper():
+    """The API and the helper must see the same kernel mount table.
 
-    `ProtectSystem=strict` remounts everything read-only and `ReadWritePaths=`
-    hands specific paths back as a *bind mount*. A bind does not contain
-    subdirectories mounted later, so a drive the helper mounted after the API
-    started was invisible there: mounted in the kernel, empty in the Vault, and
-    read-only on upload. `full` leaves /mnt alone, and the service namespace is
-    a slave of the host's, so new mounts propagate in.
+    1.0.5 and earlier gave the API its own mount namespace (ProtectSystem=,
+    PrivateTmp=, ReadWritePaths= ...). A namespace attached to the host as a
+    slave should receive host mounts, but a bind mount does not include
+    subdirectories mounted later, and when propagation does not reach the host
+    the helper's mount is invisible to lsblk, /proc/self/mountinfo and the
+    Vault: the drive is mounted in the kernel while Storage says "unmounted"
+    and the next mount request answers "already mounted". The API therefore
+    runs in the host mount namespace, like the helper.
     """
     unit = (ROOT / "deploy" / "aurora-api.service").read_text(encoding="utf-8")
-    directives: dict[str, str] = {}
-    for line in unit.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or "=" not in stripped:
-            continue
-        key, _, value = stripped.partition("=")
-        directives[key] = value
-
-    assert directives.get("ProtectSystem") == "full", directives.get("ProtectSystem")
-    assert "/mnt/aurora/drives" not in directives.get("ReadWritePaths", ""), (
-        "the mount root is back inside a ReadWritePaths bind, which a later mount "
-        "does not appear in"
-    )
-    assert "ReadWritePaths=/var/lib/aurora" in unit
+    directives = {
+        line.split("=", 1)[0].strip()
+        for line in unit.splitlines()
+        if "=" in line and not line.strip().startswith("#")
+    }
+    forbidden = {
+        "ProtectSystem", "ProtectHome", "PrivateTmp", "PrivateMounts",
+        "ProtectKernelTunables", "ProtectKernelModules", "ProtectControlGroups",
+        "ReadWritePaths", "ReadOnlyPaths", "InaccessiblePaths", "BindPaths",
+        "BindReadOnlyPaths", "TemporaryFileSystem", "PrivateDevices", "MountFlags",
+    }
+    assert not (directives & forbidden), sorted(directives & forbidden)
+    assert "RestrictAddressFamilies" in directives
+    assert "KillMode" in directives

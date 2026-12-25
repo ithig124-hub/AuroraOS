@@ -130,6 +130,30 @@ def _unescape(field: str) -> str:
     return _ESCAPE_RE.sub(lambda match: chr(int(match.group(1), 8)), field)
 
 
+def _parse_mountinfo_entries(text: str) -> list[dict]:
+    """Parsed /proc/self/mountinfo rows, one dict per mount."""
+    entries: list[dict] = []
+    for line in text.splitlines():
+        head, separator, tail = line.partition(" - ")
+        if not separator:
+            continue
+        left = head.split()
+        right = tail.split()
+        if len(left) < 6 or len(right) < 2:
+            continue
+        entries.append(
+            {
+                "mountpoint": _unescape(left[4]),
+                "root": _unescape(left[3]),
+                "devno": left[2],
+                "fstype": right[0],
+                "source": _unescape(right[1]),
+                "read_only": "ro" in left[5].split(","),
+            }
+        )
+    return entries
+
+
 def _parse_mountinfo(text: str) -> list[tuple[str, str]]:
     """``(mount point, source device)`` for every line of /proc/self/mountinfo.
 
@@ -140,38 +164,60 @@ def _parse_mountinfo(text: str) -> list[tuple[str, str]]:
     the start returns the *root* field instead (usually "/"), which makes every
     device look unmounted.
     """
-    mounts: list[tuple[str, str]] = []
-    for line in text.splitlines():
-        head, separator, tail = line.partition(" - ")
-        if not separator:
-            continue
-        left = head.split()
-        right = tail.split()
-        if len(left) < 5 or len(right) < 2:
-            continue
-        mounts.append((_unescape(left[4]), _unescape(right[1])))
-    return mounts
+    return [(entry["mountpoint"], entry["source"]) for entry in _parse_mountinfo_entries(text)]
 
 
-def _list_mounts() -> list[tuple[str, str]]:
+def _list_mount_entries() -> list[dict]:
     try:
         text = Path("/proc/self/mountinfo").read_text(encoding="utf-8", errors="replace")
     except OSError:
         return []
-    return _parse_mountinfo(text)
+    return _parse_mountinfo_entries(text)
+
+
+def _list_mounts() -> list[tuple[str, str]]:
+    return [(entry["mountpoint"], entry["source"]) for entry in _list_mount_entries()]
+
+
+def _mount_entry(target: str) -> dict:
+    for entry in _list_mount_entries():
+        if entry["mountpoint"] == target:
+            return entry
+    return {}
 
 
 def _is_mounted(target: str) -> bool:
     return any(mp == target for mp, _ in _list_mounts())
 
 
-def _device_mountpoint(device: str) -> str | None:
+def _is_under(path: str | Path, root: Path) -> bool:
+    """True for a path strictly inside ``root`` (the root itself is not inside)."""
+    try:
+        resolved = Path(path).resolve(strict=False)
+        root_resolved = root.resolve()
+    except OSError:
+        return False
+    return resolved != root_resolved and resolved.is_relative_to(root_resolved)
+
+
+def _device_mountpoints(device: str) -> list[str]:
+    want = os.path.realpath(device)
+    points: list[str] = []
     for mount_point, source in _list_mounts():
         if not mount_point or mount_point == "/":
             continue
-        if os.path.realpath(source) == os.path.realpath(device):
-            return mount_point
-    return None
+        if source and os.path.realpath(source) == want:
+            points.append(mount_point)
+    return points
+
+
+def _device_mountpoint(device: str, prefer_root: Path | None = None) -> str | None:
+    points = _device_mountpoints(device)
+    if prefer_root is not None:
+        for mount_point in points:
+            if _is_under(mount_point, prefer_root):
+                return mount_point
+    return points[0] if points else None
 
 
 def _is_system_device(device: str) -> bool:
@@ -198,14 +244,17 @@ def mount_namespace_private() -> bool:
 
     A service with its own mount namespace (ProtectSystem=, ProtectHome=,
     PrivateTmp=, PrivateMounts=, ProtectKernelTunables=, ProtectControlGroups=,
-    BindPaths= ...) is attached to the host as a *slave*. Mounts made inside it
-    never propagate back out, so `mount` exits 0 while the drive stays
-    unreachable to the API, to the Vault and to the desktop. Comparing this
-    process's namespace against PID 1 - the host's init, which owns the real
-    namespace - catches that before anything is mounted.
+    ProtectKernelModules=, BindPaths= ...) is attached to the host as a *slave*.
+    Mounts made inside it never propagate back out, so `mount` exits 0 while
+    the drive stays unreachable to the API, to the Vault and to the desktop.
+    Comparing this process's namespace against PID 1 - the host's init, which
+    owns the real namespace - catches that before anything is mounted.
 
-    Returns False when it cannot be determined (no procfs, or PID 1 unreadable)
-    so the caller is never blocked by a guess.
+    Reading /proc/1/ns/mnt is a ptrace-checked readlink: PID 1 is not dumpable,
+    so it needs CAP_SYS_PTRACE, which aurora-helper.service keeps in its
+    CapabilityBoundingSet for exactly this check. Without it the read fails and
+    this returns False ("cannot be determined"), which is why the unit must
+    never give the helper its own mount namespace in the first place.
     """
     own = _namespace_id("self")
     host = _namespace_id("1")
@@ -361,8 +410,11 @@ def op_storage_mount(ctx: Context, params: dict, peer: str = "") -> dict:
         raise HelperError("private_mount_namespace", _NAMESPACE_HELP)
     if not _db_approved(ctx, stable_id):
         raise HelperError("not_approved", "The device is not approved in Aurora.")
-    mounted_at = _device_mountpoint(device)
-    if mounted_at:
+    # Prefer a mount under Aurora's own root when the device is mounted in more
+    # than one place: that mount is the one this request wanted. A mount
+    # anywhere else is refused straight away, before anything else is checked.
+    mounted_at = _device_mountpoint(device, prefer_root=ctx.mount_root)
+    if mounted_at and not _is_under(mounted_at, ctx.mount_root):
         raise HelperError("already_mounted", f"The device is already mounted at {mounted_at}.")
 
     # Re-read identity from the kernel; the caller's view may be stale.
@@ -379,6 +431,32 @@ def op_storage_mount(ctx: Context, params: dict, peer: str = "") -> dict:
         raise HelperError("identity_changed", "Device filesystem changed since discovery.")
     if not _device_present(device):
         raise HelperError("device_missing", "The block device has disappeared.")
+
+    if mounted_at:
+        # Already mounted under Aurora's own mount root: this is the mount the
+        # request wanted, so adopt it instead of refusing. Its identity and
+        # approval were just re-checked above, so the mount is really this
+        # approved device. Nothing is mounted again; the existing mount is
+        # checked for readability and reported as success.
+        existing = Path(mounted_at).resolve(strict=False)
+        try:
+            with os.scandir(existing) as entries:
+                next(entries, None)
+        except OSError as exc:
+            raise HelperError(
+                "adopt_failed",
+                f"The device is mounted at {mounted_at}, but the helper cannot read it: "
+                f"{exc.strerror or exc}.",
+            ) from None
+        entry = _mount_entry(str(existing))
+        audit(ctx, "storage.mount", "ok", f"adopted existing mount {device} -> {existing}", peer)
+        return {
+            "mounted": True,
+            "adopted": True,
+            "target": str(existing),
+            "read_only": bool(entry.get("read_only")) if entry else read_only,
+            "dry_run": ctx.dry_run,
+        }
 
     if not target.exists():
         target.mkdir(parents=True, exist_ok=True)

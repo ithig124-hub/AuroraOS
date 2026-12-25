@@ -332,15 +332,25 @@ Policy tests:
   offset (which returns the mount's root, and makes every device look
   unmounted); escaped mount points such as `/media/pi/MY\040DRIVE` are
   unescaped, and unusable lines are ignored.
-- A device the kernel already has mounted is refused with `already_mounted` and
-  the mount point named, and the running system's own device is recognised as
-  mounted at `/`.
-- The installed `deploy/aurora-helper.service` contains none of the directives
-  that put a service in its own mount namespace (`ProtectSystem=`,
-  `ProtectHome=`, `PrivateTmp=`, `PrivateMounts=`, `ProtectKernelTunables=`,
-  `ProtectControlGroups=`, `BindPaths=`, `ReadOnlyPaths=`, `InaccessiblePaths=`,
-  `TemporaryFileSystem=`), while still carrying its capability bounding set and
-  address-family restriction. This guards a class of failure no unit test can
+- A device the kernel already has mounted somewhere outside Aurora's mount root
+  is refused with `already_mounted` and the mount point named; a device already
+  mounted under Aurora's own mount root is adopted (identity and approval are
+  re-checked, the mount is read, success is reported and no `mount` runs). The
+  running system's own device is recognised as mounted at `/`.
+- Discovery trusts the kernel's `/proc/self/mountinfo` when `lsblk`'s
+  MOUNTPOINTS misses a mount (FUSE exFAT, an older lsblk): the drive is shown
+  as `mounted`, counted in `mounted`, and a mount outside the root is shown as
+  `mounted-external`. An existing mount under the root is adopted by a mount
+  request, and an `already_mounted` reply from an older helper is adopted when
+  the mount is visible.
+- The installed `deploy/aurora-helper.service` and `deploy/aurora-api.service`
+  contain none of the directives that put a service in its own mount namespace
+  (`ProtectSystem=`, `ProtectHome=`, `PrivateTmp=`, `PrivateMounts=`,
+  `ProtectKernelTunables=`, `ProtectKernelModules=`, `ProtectControlGroups=`,
+  `ReadWritePaths=`, `ReadOnlyPaths=`, `BindPaths=`, `BindReadOnlyPaths=`,
+  `InaccessiblePaths=`, `TemporaryFileSystem=`, `PrivateDevices=`, `MountFlags=`),
+  while the helper still carries its capability bounding set (including
+  `CAP_SYS_PTRACE` for the PID 1 namespace check) and address-family restriction. This guards a class of failure no unit test can
   see at runtime: a helper in a private mount namespace mounts a drive that
   nothing else can see, then refuses it forever after.
 - Mounting is refused with `private_mount_namespace` *before* the mount point is

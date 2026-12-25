@@ -45,23 +45,17 @@ TimeoutStopSec=25
 # writes for `systemctl --no-block restart aurora-api.service`, and that rule
 # cannot work when the kernel forbids gaining privileges. The helper unit keeps
 # its own, stricter sandbox.
-PrivateTmp=yes
-# Deliberately `full`, not `strict`: `strict` makes the whole filesystem
-# read-only and then hands back specific paths as writable with
-# ReadWritePaths=, which is implemented as a private bind mount. A bind mount
-# does not include subdirectories mounted *later*, so a drive the helper mounts
-# at /mnt/aurora/drives/<name> after this service started never appeared inside
-# the API: the drive was mounted and the Vault still saw an empty folder it
-# could not write to. `full` leaves /mnt alone, and because the service's mount
-# namespace is a slave of the host's, mounts the helper creates are visible
-# here. The data directory is still protected by ProtectSystem= and owned by
-# the service user.
-ProtectSystem=full
-ProtectHome=read-only
-ReadWritePaths=/var/lib/aurora
-ProtectKernelTunables=yes
-ProtectKernelModules=yes
-ProtectControlGroups=yes
+# The API and the helper must see the same mount table. ProtectSystem=,
+# ProtectHome=, PrivateTmp=, ProtectKernelTunables=, ProtectKernelModules=,
+# ProtectControlGroups=, ReadWritePaths= and BindPaths= each give the unit its
+# own mount namespace. systemd attaches that namespace to the host as a slave,
+# so host mounts should propagate in, but a bind mount (ReadWritePaths=) does
+# not include subdirectories mounted later, and any break in propagation makes
+# the API blind to the drive the helper just mounted: the drive is mounted in
+# the kernel while lsblk and the Vault see nothing. 1.0.6 keeps the API in the
+# host mount namespace, like the helper, so lsblk and /proc/self/mountinfo show
+# exactly what the helper mounted. The real boundary is unchanged: the API runs
+# as the unprivileged service user and /opt/aurora stays root-owned.
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 RestrictNamespaces=yes
 LockPersonality=yes

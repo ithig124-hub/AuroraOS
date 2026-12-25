@@ -205,6 +205,132 @@ def _mountpoints(raw: dict) -> list[str]:
     return [p for p in points if p]
 
 
+_MOUNT_ESCAPE_RE = re.compile(r"\\([0-7]{3})")
+
+
+def _unescape_mount_field(value: str) -> str:
+    """Undo the octal escaping mountinfo uses for space, tab, newline, backslash."""
+    return _MOUNT_ESCAPE_RE.sub(lambda match: chr(int(match.group(1), 8)), value)
+
+
+def _parse_mountinfo(text: str) -> list[dict]:
+    """Mount entries from /proc/self/mountinfo, split at its `` - `` separator.
+
+    A line reads ``id parent major:minor root mount-point options [optional
+    fields] - fstype source super-options``. The optional-fields section has no
+    fixed width, so the line is split around `` - `` and the filesystem type and
+    source are read from the right-hand side. The helper parses the same table;
+    discovery and the helper must agree on what the kernel has mounted.
+    """
+    entries: list[dict] = []
+    for line in text.splitlines():
+        head, separator, tail = line.partition(" - ")
+        if not separator:
+            continue
+        left = head.split()
+        right = tail.split()
+        if len(left) < 6 or len(right) < 2:
+            continue
+        entries.append(
+            {
+                "mountpoint": _unescape_mount_field(left[4]),
+                "root": _unescape_mount_field(left[3]),
+                "devno": left[2],
+                "fstype": right[0],
+                "source": _unescape_mount_field(right[1]),
+                "read_only": "ro" in left[5].split(","),
+            }
+        )
+    return entries
+
+
+def _kernel_mounts() -> list[dict]:
+    """The kernel's mount table as this process sees it (empty if unreadable)."""
+    try:
+        text = Path("/proc/self/mountinfo").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    return _parse_mountinfo(text)
+
+
+def _device_devno(name: str) -> str:
+    """``major:minor`` of a block device from sysfs, or '' when unavailable."""
+    if not name or "/" in name:
+        return ""
+    try:
+        return (Path("/sys/class/block") / name / "dev").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _kernel_mount_matches(entry: dict, volume: Volume, devno: str) -> bool:
+    """Whether a kernel mount belongs to this block device.
+
+    Two independent signals, because one is not enough: the filesystem's device
+    number matches the block device's ``major:minor`` for a kernel driver, and
+    the mount source resolves to the device node for a FUSE driver (exfat-fuse,
+    ntfs-3g), whose mount carries an anonymous device number instead.
+    """
+    source = entry.get("source") or ""
+    device = volume.device or ""
+    if source and device and source.startswith("/"):
+        try:
+            if os.path.realpath(source) == os.path.realpath(device):
+                return True
+        except OSError:
+            pass
+    if devno and entry.get("devno") == devno:
+        return True
+    return False
+
+
+def apply_kernel_mounts(settings: Settings, volumes: list[Volume]) -> list[Volume]:
+    """Make mount state agree with the kernel's own mount table.
+
+    lsblk's MOUNTPOINTS is the primary source but it can be incomplete: a mount
+    the kernel has may be missing there (a FUSE mount, an older lsblk, a mount
+    made after discovery started). The helper reads /proc/self/mountinfo, so a
+    drive the helper reports as mounted must never look unmounted here. A mount
+    inside Aurora's own mount root wins over one elsewhere, and the kernel's
+    read-only flag replaces any stored policy, because an existing mount keeps
+    the flags it was made with.
+    """
+    if not sys.platform.startswith("linux") or not volumes:
+        return volumes
+    mounts = _kernel_mounts()
+    if not mounts:
+        return volumes
+    root = settings.mount_root
+    for volume in volumes:
+        if volume.demo or volume.system:
+            continue
+        devno = _device_devno(volume.name)
+        matches = [entry for entry in mounts if _kernel_mount_matches(entry, volume, devno)]
+        if not matches:
+            continue
+        managed = [
+            entry for entry in matches
+            if entry["mountpoint"] and entry["mountpoint"] != str(root)
+            and _inside(Path(entry["mountpoint"]), root)
+        ]
+        if managed:
+            chosen = next(
+                (entry for entry in managed if entry["mountpoint"] == volume.mountpoint),
+                managed[0],
+            )
+        elif volume.mountpoint:
+            chosen = next((entry for entry in matches if entry["mountpoint"] == volume.mountpoint), None)
+        else:
+            chosen = matches[0]
+        if chosen is None:
+            continue
+        if volume.mountpoint != chosen["mountpoint"] or volume.used is None:
+            volume.mountpoint = chosen["mountpoint"]
+            volume.used, volume.free = _disk_usage(chosen["mountpoint"])
+        volume.read_only = bool(chosen["read_only"])
+    return volumes
+
+
 def _root_device_names() -> set[str]:
     """Kernel names of the device tree that hosts the running system."""
     names: set[str] = set()
@@ -904,6 +1030,7 @@ def discover(
     else:
         volumes, filtered = external_mass_storage(volumes)
         _last_filtered[:] = filtered
+        apply_kernel_mounts(settings, volumes)
 
     for volume in volumes:
         if volume.demo:
@@ -1098,6 +1225,45 @@ def adopt(settings: Settings, stable_id: str, actor: str) -> dict:
     return mount(settings, stable_id, actor)
 
 
+def _adopt_managed_mount(settings: Settings, volume: Volume, actor: str) -> dict:
+    """Accept a mount already under Aurora's own mount root as success.
+
+    The kernel already has the drive mounted where Aurora mounts drives: it can
+    be left over from an earlier attempt, from the helper's own mount, or from
+    a restart. Refusing it with "already mounted" left the page saying
+    "unmounted" while the drive was mounted and unusable. Adopting it checks
+    that the service user can really read and write it, records the mount and
+    reports it, exactly as a fresh mount would.
+    """
+    fresh = find_volume(settings, volume.stable_id, fresh=True)
+    point = fresh.mountpoint or volume.mountpoint or ""
+    if not point or not _inside(Path(point), settings.mount_root):
+        raise StorageError(
+            "not_managed",
+            "That drive is mounted outside Aurora's mount root, so Aurora will not take it over.",
+            409,
+        )
+    fresh.access = probe_access(fresh, cache=False)
+    now = db.utcnow()
+    with db.session(settings) as conn:
+        conn.execute(
+            "UPDATE volumes SET last_mount = ?, last_seen = ? WHERE stable_id = ?",
+            (now, now, fresh.stable_id),
+        )
+        db.audit(conn, actor, "storage.mount", fresh.stable_id, "ok", f"adopted existing mount at {point}")
+        db.insert_notification(
+            conn, "success", f"{fresh.display_name} mounted",
+            f"Available at {point}", source="storage",
+        )
+        if fresh.access.get("write") is False and not fresh.read_only:
+            db.insert_notification(
+                conn, "warning",
+                f"{fresh.display_name} is mounted but Aurora cannot write to it",
+                fresh.access.get("reason") or "", source="storage",
+            )
+    return fresh.to_dict()
+
+
 def validate_mount(settings: Settings, volume: Volume, target: Path) -> list[str]:
     problems: list[str] = []
     if volume.system:
@@ -1125,6 +1291,8 @@ def mount(settings: Settings, stable_id: str, actor: str) -> dict:
         raise StorageError("not_supported", reason or "Mounting is unavailable on this host.")
     # Identity is re-read from the kernel immediately before acting.
     volume = find_volume(settings, stable_id, fresh=True)
+    if volume.mountpoint and _inside(Path(volume.mountpoint), settings.mount_root):
+        return _adopt_managed_mount(settings, volume, actor)
     target = mount_target_for(settings, volume)
     problems = validate_mount(settings, volume, target)
     if problems:
@@ -1159,6 +1327,13 @@ def mount(settings: Settings, stable_id: str, actor: str) -> dict:
     reply = _helper_call(settings, request)
     if not reply.get("ok"):
         error = reply.get("error") or {}
+        if error.get("code") == "already_mounted":
+            # The kernel already has it mounted: if it is under Aurora's own
+            # mount root, adopt it instead of failing on a mount that is
+            # already the one Aurora wanted.
+            fresh = find_volume(settings, stable_id, fresh=True)
+            if fresh.mountpoint and _inside(Path(fresh.mountpoint), settings.mount_root):
+                return _adopt_managed_mount(settings, fresh, actor)
         with db.session(settings) as conn:
             db.audit(conn, actor, "storage.mount", stable_id, "error", str(error.get("message", ""))[:300])
         raise StorageError(error.get("code", "mount_failed"), error.get("message", "Mount failed."), 409)
