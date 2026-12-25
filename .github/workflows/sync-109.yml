@@ -1,0 +1,25 @@
+name: sync-109
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Sync
+        run: |
+          set -euo pipefail
+          curl -sSL -o /tmp/a.zip https://github.com/ithig124-hub/AuroraOS/releases/download/v1.0.9/ODYSSEY-AuroraOS-1.0.9.zip
+          echo "8a22d04ff8f5d8c8955f42d7748bc439f1bbd10f7d6de274d27f287a21f272f1  /tmp/a.zip" | sha256sum -c -
+          rm -rf /tmp/a && mkdir -p /tmp/a && unzip -q /tmp/a.zip -d /tmp/a
+          rsync -a --delete --exclude '.git' --exclude '.github' --exclude '.gitignore' /tmp/a/aurora-1.0.9/ ./
+          git rm -q .github/workflows/sync-109.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Sync AuroraOS 1.0.9 from release asset"
+          git push origin HEAD:main
