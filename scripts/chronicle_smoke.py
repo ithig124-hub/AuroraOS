@@ -59,9 +59,27 @@ def main() -> None:
     expect(status == 200 and health.get("service") == "chronicle" and health.get("apiVersion") == "v1",
            f"GET /health answered: {health.get('serverName')} ({health.get('serverId')})")
 
-    status, raw, _ = call(base, "POST", f"{api}/devices/pair",
-                          json_body={"inviteCode": "smoke", "deviceLabel": "Smoke client",
-                                     "platform": "android", "appVersion": "1.0.0"})
+    status, raw, _ = call(base, "GET", f"{api}/pair-request?deviceLabel=Smoke%20client&platform=android&appVersion=1.0.0")
+    offer = json.loads(raw)
+    if status == 200 and offer.get("pending") and offer.get("source") == "phone":
+        expect(offer.get("approved") is False, "GET /pair-request created an incoming phone request")
+        status, raw, _ = call(base, "GET", f"{api}/pair-request/incoming")
+        incoming = json.loads(raw)
+        expect(status == 200 and incoming.get("requestId") == offer.get("requestId"),
+               "GET /pair-request/incoming shows the phone request")
+        status, raw, _ = call(base, "POST", f"{api}/pair-request/accept",
+                              json_body={"requestId": offer["requestId"]})
+        accepted = json.loads(raw)
+        expect(status == 200 and accepted.get("approved") is True,
+               "POST /pair-request/accept accepted the phone request")
+        status, raw, _ = call(base, "POST", f"{api}/devices/pair",
+                              json_body={"inviteCode": "", "deviceLabel": "Smoke client",
+                                         "platform": "android", "appVersion": "1.0.0",
+                                         "requestId": offer["requestId"], "pairToken": offer["pairToken"]})
+    else:
+        status, raw, _ = call(base, "POST", f"{api}/devices/pair",
+                              json_body={"inviteCode": "smoke", "deviceLabel": "Smoke client",
+                                         "platform": "android", "appVersion": "1.0.0"})
     paired = json.loads(raw)
     expect(status == 200 and paired.get("deviceToken"), "POST /devices/pair issued a device token")
     token = paired["deviceToken"]

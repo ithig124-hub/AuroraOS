@@ -184,6 +184,13 @@ results. Those remain target-hardware acceptance work.
   chosen drive comes first in the Vault, the Library id and Chronicle uploads.
 - The helper releases only paths strictly inside its own mount root or the
   media roots: `/`, `/etc`, `/media` and `/var/lib/aurora` are refused.
+- 1.0.9: the Aurora page shows an incoming phone request without creating one;
+  pairing an unapproved `phone` request is refused with `pair_request_pending`;
+  accepting it lets the phone pair with no typed code; a remembered phone
+  reconnects with its saved token and needs no second Accept; a dashboard offer
+  is preapproved; manual invite pairing still works; the mDNS responder builds
+  PTR/SRV/TXT/A records for `_aurora._tcp` and `_chronicle._tcp`, answers a real
+  UDP query on loopback as an unprivileged process, and can be disabled.
 - NTFS resolves to `ntfs3`, `ntfs-3g` or the kernel driver as available, and an
   unreadable `/proc/filesystems` is never used to guess a driver name.
 

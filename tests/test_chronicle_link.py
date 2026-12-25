@@ -198,3 +198,13 @@ def test_public_status_tolerates_odd_shapes(client):
     assert isinstance(result["urls"], list)
     assert result["apiBase"] == "/api/chronicle/v1"
     assert result["pairing"]["hint"]
+
+
+def test_status_document_reports_wifi_discovery_details(client):
+    body = client.get(f"{BASE}/status").json()
+    discovery = body["discovery"]
+    assert "_aurora._tcp" in discovery["services"]
+    assert "_chronicle._tcp" in discovery["services"]
+    assert discovery["port"] == 8788
+    assert "homecloud.local" in discovery["hostnames"]
+    assert isinstance(discovery["advertised"], bool)

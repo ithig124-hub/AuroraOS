@@ -52,6 +52,10 @@ class PairDeclineRequest(BaseModel):
     requestId: str = Field(default="", max_length=80)
 
 
+class PairAcceptRequest(BaseModel):
+    requestId: str = Field(default="", max_length=80)
+
+
 class UploadStartRequest(BaseModel):
     name: str = Field(min_length=1, max_length=255)
     parentId: str | None = None
@@ -147,18 +151,58 @@ def _pair_request_document(request: Request, state: dict | None = None) -> dict:
 
 
 @router.get("/pair-request")
-def get_pair_request(request: Request) -> dict:
+def get_pair_request(
+    request: Request,
+    deviceLabel: str = Query(default="", max_length=120),
+    platform: str = Query(default="", max_length=40),
+    appVersion: str = Query(default="", max_length=40),
+) -> dict:
     """Current same-Wi-Fi pairing request. A free phone on the LAN polls this.
 
-    When no phone is connected, Aurora offers a fresh short-lived request
-    automatically so the phone can show an Accept prompt with no typed code.
+    When no phone is connected, the phone's poll creates a short-lived request
+    with source ``phone``. The Aurora page shows it as an incoming request and
+    the owner taps Accept phone; the phone then completes pairing with the
+    request token and no typed code.
     """
-    return _pair_request_document(request)
+    settings = request.app.state.settings
+    devices = chronicle.list_devices(settings)
+    online = any(item.get("online") for item in devices)
+    state = chronicle.pending_pair_request(
+        settings,
+        auto=True,
+        paired_online=online,
+        source="phone",
+        device_label=deviceLabel,
+        platform=platform,
+        app_version=appVersion,
+        client_ip=request.client.host if request.client else "",
+    )
+    return _pair_request_document(request, state)
+
+
+@router.get("/pair-request/incoming")
+def incoming_pair_request(request: Request) -> dict:
+    """Latest open request for the Aurora page. It never creates a request."""
+    state = chronicle.peek_pair_request(request.app.state.settings)
+    return _pair_request_document(request, state)
+
+
+@router.post("/pair-request/accept")
+def accept_pair_request(payload: PairAcceptRequest, request: Request) -> dict:
+    """Accept an incoming phone pair request on the Aurora page."""
+    result = chronicle.approve_pair_request(request.app.state.settings, payload.requestId)
+    link = getattr(request.app.state, "chronicle_link", None)
+    if link is not None:
+        try:
+            link.wake()
+        except Exception:  # noqa: BLE001 - the request exists either way
+            pass
+    return result
 
 
 @router.post("/pair-request")
 def offer_pair_request(request: Request) -> dict:
-    """Send a new pairing request now (used by the Chronicle dashboard button)."""
+    """Send a new preapproved pair request now (Chronicle page button)."""
     settings = request.app.state.settings
     state = chronicle.create_pair_request(settings, source="dashboard")
     link = getattr(request.app.state, "chronicle_link", None)
@@ -180,15 +224,36 @@ def _status_response(request: Request) -> dict:
     settings = request.app.state.settings
     try:
         state = chronicle_link.status_snapshot(request.app)
-        return chronicle_link.public_status(settings, state)
+        document = chronicle_link.public_status(settings, state)
     except Exception as exc:  # noqa: BLE001 - the page must load with a real message
         fallback = chronicle_link.waiting_state(settings)
         fallback["message"] = "Aurora could not read the Chronicle status right now. It keeps trying in the background."
         fallback["error"] = str(exc)[:200]
         try:
-            return chronicle_link.public_status(settings, fallback)
+            document = chronicle_link.public_status(settings, fallback)
         except Exception:  # noqa: BLE001
             return fallback
+    try:
+        document = chronicle_link.with_live_devices(settings, document)
+    except Exception:  # noqa: BLE001 - status must always answer
+        pass
+    mdns = getattr(request.app.state, "chronicle_mdns", None)
+    if mdns is not None:
+        try:
+            info = mdns.status()
+            discovery = dict(document.get("discovery") or {})
+            discovery.update({
+                "hostnames": list(info.get("hostnames") or discovery.get("hostnames") or []),
+                "services": list(info.get("services") or discovery.get("services") or ["_aurora._tcp", "_chronicle._tcp"]),
+                "port": info.get("port") or discovery.get("port"),
+                "advertised": bool(info.get("running")),
+                "reason": str(info.get("reason") or ""),
+                "addresses": list(info.get("addresses") or []),
+            })
+            document["discovery"] = discovery
+        except Exception:  # noqa: BLE001
+            pass
+    return document
 
 
 @router.get("/status")

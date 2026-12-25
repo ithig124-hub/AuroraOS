@@ -339,11 +339,26 @@ def test_pair_request_can_be_accepted_without_typing_a_code(client, monkeypatch)
     assert request["pairToken"]
     assert request["serverName"] == "AuroraOS"
     assert request["codeRequired"] is False
+    assert request["source"] == "phone"
+    assert request["approved"] is False and request["requiresApproval"] is True
 
     # Polling again returns the same open request, not a new one.
     again = client.get(f"{BASE}/pair-request").json()
     assert again["requestId"] == request["requestId"]
     assert again["pairToken"] == request["pairToken"]
+
+    # The phone cannot pair until the owner accepts the request on Aurora.
+    waiting = client.post(
+        f"{BASE}/devices/pair",
+        json={"deviceLabel": "Ithiel's phone", "platform": "android", "appVersion": "1.2.0",
+              "requestId": request["requestId"], "pairToken": request["pairToken"]},
+    )
+    assert waiting.status_code == 409
+    assert waiting.json()["error"]["code"] == "pair_request_pending"
+    assert "Accept phone" in waiting.json()["error"]["message"]
+    accepted = client.post(f"{BASE}/pair-request/accept", json={"requestId": request["requestId"]})
+    assert accepted.status_code == 200
+    assert accepted.json()["approved"] is True and accepted.json()["approvedAt"]
 
     paired = client.post(
         f"{BASE}/devices/pair",
@@ -374,6 +389,7 @@ def test_pair_request_can_be_accepted_without_typing_a_code(client, monkeypatch)
     assert fresh.status_code == 200
     assert fresh.json()["pending"] is True
     assert fresh.json()["requestId"] != request["requestId"]
+    assert fresh.json()["source"] == "dashboard" and fresh.json()["approved"] is True
 
 
 def test_pair_request_decline_and_expiry(client, monkeypatch):
@@ -418,6 +434,7 @@ def test_pair_request_keeps_the_optional_pair_code(client, monkeypatch):
     )
     assert missing.status_code == 401
     assert missing.json()["error"]["code"] == "invalid_invite"
+    assert client.post(f"{BASE}/pair-request/accept", json={"requestId": request["requestId"]}).json()["approved"] is True
     accepted = client.post(
         f"{BASE}/devices/pair",
         json={"deviceLabel": "Phone", "inviteCode": "secret-code",
@@ -588,3 +605,103 @@ def test_the_drive_chosen_for_the_library_is_the_chronicle_upload_drive(
     assert commit["driveLabel"] == "STUDIO"
     assert (settings.mount_root / "STUDIO" / "Chronicle" / "picked.txt").read_bytes() == data
     assert not (connected_chilldrive["mount"] / "Chronicle" / "picked.txt").exists()
+
+
+def test_incoming_page_shows_a_phone_request_and_never_creates_one(client, monkeypatch):
+    monkeypatch.delenv("AURORA_CHRONICLE_PAIR_CODE", raising=False)
+    initial = client.get(f"{BASE}/pair-request/incoming").json()
+    assert initial["pending"] is False
+    with db_mod.session(load_settings()) as conn:
+        count = conn.execute("SELECT COUNT(*) AS n FROM chronicle_pair_requests").fetchone()["n"]
+    assert count == 0
+
+    polled = client.get(
+        f"{BASE}/pair-request",
+        params={"deviceLabel": "Ithiel's phone", "platform": "android", "appVersion": "1.3.0"},
+    ).json()
+    assert polled["pending"] is True and polled["source"] == "phone"
+    assert polled["approved"] is False and polled["requiresApproval"] is True
+    assert polled["deviceLabel"] == "Ithiel's phone"
+    assert polled["appVersion"] == "1.3.0"
+
+    shown = client.get(f"{BASE}/pair-request/incoming").json()
+    assert shown["pending"] is True
+    assert shown["requestId"] == polled["requestId"]
+    assert shown["source"] == "phone"
+    assert shown["deviceLabel"] == "Ithiel's phone"
+    assert shown["approved"] is False
+    assert shown["requesterIp"]
+
+    wrong = client.post(f"{BASE}/pair-request/accept", json={"requestId": "prq-missing"})
+    assert wrong.status_code == 200 and wrong.json()["approved"] is False
+    accepted = client.post(f"{BASE}/pair-request/accept", json={"requestId": polled["requestId"]})
+    assert accepted.status_code == 200
+    assert accepted.json()["ok"] is True and accepted.json()["approved"] is True
+    assert accepted.json()["approvedAt"]
+    assert client.get(f"{BASE}/pair-request/incoming").json()["approved"] is True
+
+
+def test_remembered_phone_reconnects_without_another_approval(client, monkeypatch):
+    monkeypatch.delenv("AURORA_CHRONICLE_PAIR_CODE", raising=False)
+    first = client.get(f"{BASE}/pair-request").json()
+    blocked = client.post(
+        f"{BASE}/devices/pair",
+        json={"deviceLabel": "Ithiel's phone", "requestId": first["requestId"], "pairToken": first["pairToken"]},
+    )
+    assert blocked.status_code == 409
+    assert blocked.json()["error"]["code"] == "pair_request_pending"
+    assert "Accept phone" in blocked.json()["error"]["message"]
+    client.post(f"{BASE}/pair-request/accept", json={"requestId": first["requestId"]})
+    paired = client.post(
+        f"{BASE}/devices/pair",
+        json={"deviceLabel": "Ithiel's phone", "platform": "android", "appVersion": "1.3.0",
+              "requestId": first["requestId"], "pairToken": first["pairToken"]},
+    )
+    assert paired.status_code == 200, paired.text
+    device = paired.json()
+    token = device["deviceToken"]
+
+    # No new request is offered while the remembered phone is online.
+    while_online = client.get(f"{BASE}/pair-request").json()
+    assert while_online["pending"] is False
+    assert while_online["reason"] == "already_connected"
+
+    # The phone goes quiet, then comes back with its saved token.
+    with db_mod.session(load_settings()) as conn:
+        conn.execute(
+            "UPDATE chronicle_devices SET last_seen_at = ? WHERE id = ?",
+            ("2020-01-01T00:00:00Z", device["deviceId"]),
+        )
+    quiet = client.get(f"{BASE}/status").json()
+    assert quiet["connected"] is False and quiet["paired"] is True
+
+    back = client.get(f"{BASE}/capabilities", headers={"Authorization": f"Bearer {token}"})
+    assert back.status_code == 200
+    status = client.get(f"{BASE}/status").json()
+    assert status["connected"] is True
+    assert status["mode"] == "device"
+    assert status["device"]["id"] == device["deviceId"]
+    # No new request or approval was needed.
+    assert client.get(f"{BASE}/pair-request/incoming").json()["pending"] is False
+
+
+def test_dashboard_request_is_already_approved_and_manual_pair_still_works(client, monkeypatch):
+    monkeypatch.delenv("AURORA_CHRONICLE_PAIR_CODE", raising=False)
+    offered = client.post(f"{BASE}/pair-request").json()
+    assert offered["pending"] is True
+    assert offered["source"] == "dashboard"
+    assert offered["approved"] is True
+    paired = client.post(
+        f"{BASE}/devices/pair",
+        json={"deviceLabel": "Chronicle 1.2.0 phone", "platform": "android", "appVersion": "1.2.0",
+              "requestId": offered["requestId"], "pairToken": offered["pairToken"]},
+    )
+    assert paired.status_code == 200, paired.text
+
+    # A phone that pairs with a typed invite code (no request) still works.
+    manual = client.post(
+        f"{BASE}/devices/pair",
+        json={"inviteCode": "aurora", "deviceLabel": "Manual phone", "platform": "android", "appVersion": "1.2.0"},
+    )
+    assert manual.status_code == 200
+    assert manual.json()["deviceId"].startswith("dev-")

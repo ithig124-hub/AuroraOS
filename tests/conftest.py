@@ -22,6 +22,9 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv("AURORA_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("AURORA_BIND", "127.0.0.1")
     monkeypatch.setenv("AURORA_DEMO", "0")
+    # Keep unit tests off the LAN: the mDNS responder is tested directly in
+    # tests/test_chronicle_mdns.py.
+    monkeypatch.setenv("AURORA_CHRONICLE_MDNS", "0")
     monkeypatch.delenv("AURORA_HELPER_ENABLED", raising=False)
     from aurora_api.app import create_app
 

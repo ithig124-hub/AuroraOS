@@ -27,7 +27,7 @@ type ChronicleDrives = {
   configuredNames: string[];
 };
 
-/** Chronicle: auto-discovery state for the phone companion. */
+/** Chronicle: auto-discovery state and pairing for the phone companion. */
 export function Chronicle() {
   const { data, error, loading, reload, setData } = useChronicleStatus(4000);
   const [pairRequest, setPairRequest] = useState<ChroniclePairRequest | null>(null);
@@ -36,11 +36,12 @@ export function Chronicle() {
   const [actionError, setActionError] = useState("");
   const [copied, setCopied] = useState("");
 
-  // Polling this route keeps one short-lived request open, so a phone on the
-  // same Wi-Fi sees "AuroraOS wants to connect" and accepts with one tap.
+  // The phone asks Aurora to pair (GET /pair-request). This page only reads
+  // the open request; it never creates one, so a request is shown only when a
+  // phone really asked.
   const loadPairRequest = useCallback(async () => {
     try {
-      const next = await chronicleRequest<unknown>("/pair-request");
+      const next = await chronicleRequest<unknown>("/pair-request/incoming");
       setPairRequest(normalisePairRequest(next));
     } catch {
       // The status card already reports connection problems.
@@ -58,7 +59,7 @@ export function Chronicle() {
 
   useEffect(() => {
     void loadPairRequest();
-    const timer = window.setInterval(() => void loadPairRequest(), 4000);
+    const timer = window.setInterval(() => void loadPairRequest(), 3000);
     return () => window.clearInterval(timer);
   }, [loadPairRequest]);
 
@@ -81,12 +82,51 @@ export function Chronicle() {
     }
   }
 
+  async function acceptRequest() {
+    if (!pairRequest?.requestId) return;
+    setBusy("accept");
+    setActionError("");
+    try {
+      const next = await chronicleRequest<unknown>("/pair-request/accept", {
+        method: "POST",
+        body: JSON.stringify({ requestId: pairRequest.requestId }),
+      });
+      const normalised = normalisePairRequest(next);
+      if (normalised.requestId || normalised.approved) {
+        setPairRequest({ ...pairRequest, ...normalised, pending: true, approved: true });
+      }
+      await reload(true);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Aurora could not accept this phone.");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function declineRequest() {
+    if (!pairRequest?.requestId) return;
+    setBusy("decline");
+    setActionError("");
+    try {
+      await chronicleRequest("/pair-request/decline", {
+        method: "POST",
+        body: JSON.stringify({ requestId: pairRequest.requestId }),
+      });
+      setPairRequest({ ...pairRequest, pending: false, approved: false, reason: "declined", state: "declined" });
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Aurora could not decline this request.");
+    } finally {
+      setBusy("");
+    }
+  }
+
   async function checkNow() {
     setBusy("check");
     setActionError("");
     try {
       const next = await chronicleRequest<ChronicleStatus>("/status/check", { method: "POST" });
       setData(next);
+      void loadPairRequest();
       void loadDrives();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "Aurora could not check right now.");
@@ -121,19 +161,38 @@ export function Chronicle() {
   const connected = Boolean(data?.connected);
   const devices = Array.isArray(data?.devices) ? data.devices : [];
   const urls = Array.isArray(data?.urls) ? data.urls : [];
+  const hostnames = Array.isArray(data?.discovery?.hostnames) ? data.discovery.hostnames : [];
   const codeRequired = Boolean(pairRequest?.codeRequired ?? data?.pairing?.required);
+  const inviteHint = data?.pairing?.qr?.invite || "aurora";
+  const pending = Boolean(pairRequest?.pending);
+  const incoming = pending && pairRequest?.source === "phone";
+  const offered = pending && pairRequest?.source !== "phone";
+  const approved = Boolean(pairRequest?.approved);
+  const requestLabel =
+    pairRequest?.deviceLabel ||
+    (pairRequest?.requesterIp ? `Phone at ${pairRequest.requesterIp}` : "A phone on this Wi-Fi");
   const pairState = connected
     ? "A phone is connected. Nothing more to do."
-    : pairRequest?.pending
-      ? "Pair request sent. Open Chronicle on the phone and tap Connect. No code to type."
-      : pairRequest?.reason === "declined"
-        ? "The phone said Not now. Tap Send pair request when you are ready."
-        : "Looking for a phone on the same Wi-Fi…";
+    : incoming
+      ? approved
+        ? "Accepted. Tap Connect in Chronicle on the phone to finish pairing."
+        : "A phone wants to pair. Tap Accept phone to allow it, then tap Connect in Chronicle on the phone."
+      : offered
+        ? "Pair request ready. Open Chronicle on the phone and tap Connect. No code to type."
+        : pairRequest?.reason === "declined"
+          ? "The phone said Not now. Tap Send pair request when you are ready."
+          : "Waiting for a phone on the same Wi-Fi…";
   const heroMessage = data?.message ?? (error
     ? "Aurora could not read the Chronicle status. It keeps trying in the background."
     : loading
       ? "Checking the local network…"
       : "Waiting for the first check.");
+  const discoveryReason = data?.discovery?.reason ?? "";
+  const discoveryText = data?.discovery?.advertised
+    ? `On this Wi-Fi: ${hostnames.length ? hostnames.map((host) => `http://${host}:${data.discovery.port}`).join(", ") : "mDNS is on"}.`
+    : discoveryReason === "avahi-service"
+      ? "Wi-Fi discovery is served by Avahi (the system mDNS service)."
+      : "Wi-Fi discovery starts when Aurora runs as the service user on the Pi.";
 
   return (
     <div className="page chron-page">
@@ -201,21 +260,62 @@ export function Chronicle() {
             </div>
             <Icon name="qr" size={19} />
           </div>
-          <div className={`chron-pair-state ${connected ? "is-on" : ""}`}>
-            <Icon name={connected ? "check" : pairRequest?.pending ? "link" : "refresh"} size={15} />
+          <div className={`chron-pair-state ${connected || approved ? "is-on" : ""}`}>
+            <Icon name={connected || approved ? "check" : pending ? "link" : "refresh"} size={15} />
             <span>{pairState}</span>
           </div>
+          {pending && pairRequest ? (
+            <div className={`chron-request ${approved ? "is-approved" : ""}`}>
+              <div className="chron-request-head">
+                <span className={`chron-device-dot ${approved ? "on" : "off"}`} aria-hidden="true" />
+                <div className="grow">
+                  <strong>{incoming ? requestLabel : "Pair request from Aurora"}</strong>
+                  <span className="tiny faint">
+                    {pairRequest.source === "phone" ? "Asked by the phone" : "Sent from this page"}
+                    {pairRequest.requesterIp ? ` · ${pairRequest.requesterIp}` : ""}
+                    {pairRequest.appVersion ? ` · Chronicle ${pairRequest.appVersion}` : ""}
+                    {pairRequest.expiresInSeconds
+                      ? ` · expires in ${Math.max(1, Math.round(pairRequest.expiresInSeconds / 60))} min`
+                      : ""}
+                  </span>
+                </div>
+                {approved ? (
+                  <div className="chron-request-actions">
+                    <Badge tone="ok">Accepted</Badge>
+                    {offered ? (
+                      <button className="btn btn-sm btn-secondary" onClick={() => void declineRequest()} disabled={busy === "decline"}>
+                        {busy === "decline" ? "Cancelling…" : "Cancel"}
+                      </button>
+                    ) : null}
+                  </div>
+                ) : (
+                  <div className="chron-request-actions">
+                    <button className="btn btn-primary" onClick={() => void acceptRequest()} disabled={busy === "accept"}>
+                      <Icon name={busy === "accept" ? "refresh" : "check"} size={15} className={busy === "accept" ? "spin" : undefined} />
+                      {busy === "accept" ? "Accepting…" : "Accept phone"}
+                    </button>
+                    <button className="btn btn-secondary" onClick={() => void declineRequest()} disabled={busy === "decline"}>
+                      {busy === "decline" ? "Declining…" : "Decline"}
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : null}
           <ol className="chron-steps">
             <li>
-              <strong>Put the phone on the same Wi-Fi.</strong>
+              <strong>Open Chronicle on the phone on the same Wi-Fi.</strong>
               <span>
-                Open Chronicle on the phone. Aurora sends a pair request to the phone. Tap Connect on the phone.
-                No code is typed.
+                The phone asks Aurora to pair. This page shows the request. Tap <b>Accept phone</b>, then tap
+                Connect in Chronicle. No code is typed.
               </span>
             </li>
             <li>
               <strong>Use this server address if the phone asks.</strong>
-              <span>The phone finds Aurora on the home network by itself. If it does not, pick the address below or scan a QR with this URL.</span>
+              <span>
+                The phone finds Aurora on the home network by itself. If it does not, pick the address below or
+                scan a QR with this URL. {discoveryText}
+              </span>
               <div className="chron-urls">
                 {urls.length ? (
                   urls.map((url) => (
@@ -231,10 +331,14 @@ export function Chronicle() {
             </li>
             <li>
               <strong>Only if you pair by hand.</strong>
-              <span>{data?.pairing?.hint ?? "Type any invite code, for example aurora."} Chronicle shows the server name and ID before it pairs.</span>
+              <span>
+                {data?.pairing?.hint ?? "Type any invite code, for example aurora."} Chronicle shows the server name and ID before it pairs.
+              </span>
               {codeRequired ? (
                 <span className="chron-note">A pairing code is set on Aurora. On the phone, type that code after you tap Connect.</span>
-              ) : null}
+              ) : (
+                <span className="chron-note">Invite code to type on the phone: <b className="mono">{inviteHint}</b></span>
+              )}
             </li>
           </ol>
           <div className="chron-endpoint">
@@ -257,8 +361,8 @@ export function Chronicle() {
           {!devices.length ? (
             <div className="empty">
               <span className="icon"><Icon name="archive" size={20} /></span>
-              <strong>No Chronicle device paired yet</strong>
-              <p>Pair from the Chronicle app once. After that Aurora recognises the phone by itself and shows it here.</p>
+              <strong>No Chronicle phone paired yet</strong>
+              <p>Pair from the Chronicle app once. After you accept it, Aurora remembers the phone and connects to it by itself.</p>
             </div>
           ) : (
             <div className="chron-devices">
@@ -288,8 +392,8 @@ export function Chronicle() {
             </div>
           )}
           <p className="tiny faint chron-foot">
-            A paired phone counts as connected while the Chronicle app talks to Aurora. Aurora also probes the local
-            network for a Chronicle service, with no address typed in.
+            Aurora remembers each accepted phone. When the phone opens Chronicle again it connects with its saved
+            token; no second Accept is needed. A paired phone counts as connected while the Chronicle app talks to Aurora.
           </p>
         </section>
       </div>
@@ -328,9 +432,10 @@ export function Chronicle() {
 
       <Callout title="How auto-connect works">
         Aurora serves the Chronicle routes at <code className="mono">/api/chronicle/v1</code> and announces{" "}
-        <code className="mono">_chronicle._tcp</code> and <code className="mono">_aurora._tcp</code> on the local network.
-        Chronicle 1.2.0 finds Aurora there, asks for the open pair request, and shows a Connect prompt. The
-        background loop checks every {data?.intervalSeconds ?? 8} seconds and keeps trying while Chronicle is off.
+        <code className="mono">_chronicle._tcp</code> and <code className="mono">_aurora._tcp</code> on the local network as
+        the Aurora service user, so discovery works after an Update Centre update too. Chronicle finds Aurora there,
+        asks for pairing, and this page shows the request with an Accept phone button. A remembered phone reconnects
+        with its saved token and needs no Accept again. The background loop checks every {data?.intervalSeconds ?? 8} seconds.
       </Callout>
     </div>
   );

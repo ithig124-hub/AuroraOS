@@ -1,4 +1,4 @@
-# Chronicle v1 routes and auto-connect for AuroraOS (ODYSSEY 1.0.5)
+# Chronicle v1 routes, pairing and auto-connect for AuroraOS (ODYSSEY 1.0.9)
 
 This adds the server side of the Chronicle Android app, plus automatic discovery
 of Chronicle on the local network. It is additive: no existing AuroraOS table,
@@ -16,6 +16,8 @@ route or file behaviour is changed.
 | `migrations/009_chronicle.sql` | new | additive tables for items, uploads, devices, albums; `last_ip` on devices |
 | `migrations/010_chronicle_pairing.sql` | new | additive table for short-lived same-Wi-Fi pair requests |
 | `migrations/011_chronicle_drives.sql` | new | additive `drive_id`, `drive_label`, `drive_path` columns so uploads live on a chosen connected drive |
+| `migrations/012_chronicle_incoming_pairing.sql` | new | 1.0.9: requester IP, platform, app version and approval columns for incoming phone pair requests |
+| `backend/aurora_services/chronicle_mdns.py` | new | 1.0.9: mDNS responder for `_aurora._tcp` and `_chronicle._tcp` that runs as the ordinary service user |
 | `backend/aurora_services/files.py` | changed | preferred drive names from Settings (default `CHILLDRIVE`); `drive_roots()` helper |
 | `backend/aurora_api/routes/settings.py` | changed | `storage.preferred_drives` list setting (default `["CHILLDRIVE"]`) |
 | `deploy/avahi/aurora-chronicle.service` | new | advertises `_chronicle._tcp` and `_aurora._tcp` on the LAN |
@@ -26,6 +28,21 @@ route or file behaviour is changed.
 
 The migration runs automatically at startup. `deploy/setup.sh` and
 `deploy/update.sh` install the Avahi service file when Avahi is present.
+
+## Incoming pairing request and Accept (ODYSSEY 1.0.9)
+
+1. An unpaired Chronicle phone on the home Wi-Fi polls `GET /api/chronicle/v1/pair-request` (it may send optional `deviceLabel`, `platform` and `appVersion` query values). Aurora creates a 10-minute one-time request with `source: "phone"`, `approved: false`, `requiresApproval: true`, the requester IP and those details. Polling again returns the same request while it is open.
+2. The Aurora Chronicle page polls `GET /api/chronicle/v1/pair-request/incoming`. This route never creates a request; it shows the phone's request with the device name, IP and an **Accept phone** button (and **Decline**).
+3. **Accept phone** calls `POST /api/chronicle/v1/pair-request/accept` with `{requestId}`. Aurora records `approvedAt` and keeps the request pending until the phone finishes. While a `phone` request is unapproved, `POST /devices/pair` with its token returns `409 pair_request_pending` and tells the phone to tap Accept phone on Aurora; after Accept it returns the device token.
+4. `POST /api/chronicle/v1/pair-request` (the page's **Send pair request** button) creates a request with `source: "dashboard"` that is preapproved, so an offered request can be accepted on the phone without a second tap on Aurora. Legacy `auto` rows are treated as approved. Manual pairing with a typed invite code still works for the 1.2.0 contract.
+5. Aurora remembers every paired phone in `chronicle_devices`. Its device token is stored on the phone; every call with `Authorization: Bearer <deviceToken>` updates `last_seen_at` and counts as connected within 90 seconds. A remembered phone reconnects with no new request and no second Accept. `POST /devices/{id}/revoke` (the page's **Forget**) removes it.
+
+### Home-Wi-Fi discovery that works after an Update Centre update
+
+`deploy/install.sh` and `deploy/update.sh` install the Avahi file `/etc/avahi/services/aurora-chronicle.service`. A wireless Update Centre update runs as the ordinary `aurora` user and only replaces `backend`, `migrations`, `frontend/dist` and `VERSION`, so it never writes `/etc/avahi/services`. Aurora 1.0.9 therefore runs its own small mDNS responder inside the API process: it binds UDP 5353 (above 1024, so no root), joins the multicast group on the LAN interfaces, and answers queries for `_aurora._tcp.local` and `_chronicle._tcp.local` with PTR, SRV (the API port), TXT (`path=/api/chronicle/v1`, `version=v1`; `path=/` for `_aurora._tcp`) and A records for `<hostname>.local` and `homecloud.local`. It re-announces every 30 seconds and when a phone asks. When `/etc/avahi/services/aurora-chronicle.service` exists and `avahi-daemon` is active, the responder leaves announcing to Avahi.
+- `AURORA_CHRONICLE_MDNS=0` disables the responder; `force` runs it even when Avahi has the service file.
+- `AURORA_MDNS_HOSTNAMES=attic.local,homecloud.local` overrides the advertised hosts.
+- Typed addresses (`http://<pi-ip>:8788`, `http://homecloud.local:8788`, `https://...` if TLS is set) always continue to work.
 
 ## Uploads on a connected drive (ODYSSEY 1.0.5, Chronicle 1.3.0)
 
@@ -51,17 +68,19 @@ The migration runs automatically at startup. `deploy/setup.sh` and
   the Aurora Library open the first matching connected drive and mark it
   preferred; other drives stay listed after it.
 
-## Phone app note (Chronicle 1.2.0)
+## Phone app note (Chronicle 1.2.0 / 1.3.0)
 
-Chronicle 1.0.0 and 1.1.0 set `android:usesCleartextTraffic="false"` in the Android manifest and had no network security config. Android therefore blocked every plain `http://` call to `http://homecloud.local:8788` or `http://<pi-ip>:8788`, and pairing failed even though the server routes were correct. Chronicle 1.1.1 sets `usesCleartextTraffic="true"` with a network security config that permits cleartext, and the app's own address check still refuses plain HTTP to public internet hosts. Use Chronicle 1.2.0 (`Chronicle-1.2.0-debug.apk`).
+- The Drive `Chronicle-1.2.0-source.zip` uploaded on 25 Dec 2026 (1.2.0, versionCode 3) is a manual-pairing build: it has `android:usesCleartextTraffic="false"`, no network security config and no auto-pairing or pair-request polling. Android therefore blocks every plain `http://` call to `http://homecloud.local:8788` or `http://<pi-ip>:8788` on that APK, so Aurora cannot connect it over home LAN HTTP. Aurora's `/health`, `/devices/pair` (invite code), `/capabilities`, `/items`, `/uploads` and `/albums` routes match that contract, but the phone needs a build with cleartext HTTP enabled for private LAN addresses.
+- Use **Chronicle 1.3.0** (`Chronicle-1.3.0-debug.apk` from the Drive folder): it allows cleartext HTTP to private LAN addresses, discovers `_aurora._tcp` / `_chronicle._tcp`, polls `GET /pair-request`, shows the Connect prompt, and supports upload drive choice. The 24 Dec 2026 1.2.0 build has the same pairing/discovery behaviour.
+- The app's own address check still refuses plain HTTP to public internet addresses; use `https://` outside the home LAN.
 
-## Same-Wi-Fi pairing (ODYSSEY 1.0.4, Chronicle 1.2.0)
+## Same-Wi-Fi pairing (ODYSSEY 1.0.4, updated in 1.0.9, Chronicle 1.2.0 / 1.3.0)
 
-1. Aurora offers a short-lived pair request (10 minutes, one-time token). `GET /pair-request` returns the open request. When no phone is connected, Aurora creates one automatically, so no click is needed on the Pi.
-2. The unpaired Chronicle app finds Aurora on the same Wi-Fi with Android network service discovery (`_aurora._tcp` and `_chronicle._tcp` published by Avahi on port 8788) and also tries `http://homecloud.local:8788`. It polls `GET /pair-request` about every 3.5 seconds while it is running and not paired.
-3. When a request is pending, the app shows an Android notification and an in-app prompt: "Connect to <server>?". Tap **Connect** and the app calls `POST /devices/pair` with `requestId` and `pairToken` and no invite code. Aurora marks the request accepted, issues the device token, and the phone is connected at once. **Not now** calls `POST /pair-request/decline`; Aurora waits 45 seconds before offering a new request.
-4. If `AURORA_CHRONICLE_PAIR_CODE` is set on Aurora, the request says `codeRequired: true` and the Connect prompt asks for that code; the default setup asks for nothing. Manual pairing with an invite code still works, and the Pairing screen lists any Aurora found on the Wi-Fi under "Found on this Wi-Fi".
-5. On the Aurora side the Chronicle page calls `GET /pair-request` every 4 seconds and shows whether a phone is waiting, connected or declined. **Send pair request** calls `POST /pair-request` to send a fresh request now, even if a phone is already connected.
+1. The phone's poll of `GET /pair-request` creates a short-lived pair request (10 minutes, one-time token) with `source: "phone"` when no paired phone is online. Aurora no longer creates requests just because the web page is open.
+2. The unpaired Chronicle app finds Aurora on the same Wi-Fi with Android network service discovery (`_aurora._tcp` and `_chronicle._tcp` on port 8788; Avahi when its service file is installed, otherwise Aurora's own responder as the service user) and also tries `http://homecloud.local:8788`. It polls `GET /pair-request` about every 3.5 seconds while it is running and not paired.
+3. On Aurora, the Chronicle page polls `GET /pair-request/incoming` and shows the phone's request with **Accept phone** and **Decline**. Tap **Accept phone** (`POST /pair-request/accept`); then tap **Connect** in Chronicle. The app calls `POST /devices/pair` with `requestId` and `pairToken` and no invite code. Before Accept, that call returns `409 pair_request_pending` telling the phone to accept on Aurora. **Not now** calls `POST /pair-request/decline`; Aurora waits 45 seconds before offering a new request.
+4. If `AURORA_CHRONICLE_PAIR_CODE` is set on Aurora, the request says `codeRequired: true` and the Connect prompt asks for that code; the default setup asks for nothing. Manual pairing with an invite code still works, and the Pairing screen lists any Aurora found on the Wi-Fi under "Found on this Wi-Fi" (in the 1.3.0 app).
+5. **Send pair request** on the Aurora page calls `POST /pair-request` to create a preapproved request now, even if a phone is already connected. A paired phone is remembered in `chronicle_devices` and reconnects with its saved token; no second Accept is needed.
 
 ## Auto-connect: no address typed into Aurora
 
@@ -98,10 +117,12 @@ Base path: `/api/chronicle/v1`.
 | GET | `/health` | Identity check for pairing: `status`, `service`, `apiVersion`, `serverId`, `serverName` |
 | GET | `/status` | Auto-connect state, server URLs, pairing hint; no auth |
 | POST | `/status/check` | Run discovery and presence check now |
-| GET | `/pair-request` | Open same-Wi-Fi pair request; creates one automatically when no phone is connected. Returns `pending`, `requestId`, `pairToken`, `state`, `reason`, `expiresAt`, `serverId`, `serverName`, `codeRequired`, `paired`, `connected` |
-| POST | `/pair-request` | Send a fresh pair request now (dashboard button) |
-| POST | `/pair-request/decline` | Phone declines `{requestId}`; `pending` stays false for 45 seconds |
-| POST | `/devices/pair` | Pair a device. Body: `inviteCode` (manual flow) or `requestId` + `pairToken` (same-Wi-Fi request, no code typed); returns `deviceId`, `deviceToken`, `serverId`, `serverName`, `requestId` |
+| GET | `/pair-request` | A phone polls for an open pair request; creates a `source: "phone"` request when none is open and no paired phone is online. Returns `pending`, `requestId`, `pairToken`, `state`, `reason`, `source`, `deviceLabel`, `platform`, `appVersion`, `requesterIp`, `approved`, `approvedAt`, `requiresApproval`, `expiresAt`, `serverId`, `serverName`, `codeRequired`, `paired`, `connected` |
+| GET | `/pair-request/incoming` | Latest open request for the Aurora page; never creates one. Same fields as `GET /pair-request` |
+| POST | `/pair-request` | Send a fresh preapproved request from the Aurora page (`source: "dashboard"`) |
+| POST | `/pair-request/accept` | Aurora owner accepts an incoming phone request: `{requestId}`; sets `approvedAt` and returns `{ok, approved, ...request}`. Unapproved phone-request pairing is refused with `409 pair_request_pending` |
+| POST | `/pair-request/decline` | Decline `{requestId}`; `pending` stays false for 45 seconds |
+| POST | `/devices/pair` | Pair a device. Body: `inviteCode` (manual flow) or `requestId` + `pairToken` (same-Wi-Fi request, no code typed; a `phone` request must be accepted on Aurora first); returns `deviceId`, `deviceToken`, `serverId`, `serverName`, `requestId` |
 | GET | `/devices` | Paired devices with `online`, `lastSeenAt`, `lastIp` |
 | POST | `/devices/{id}/revoke` | Forget a paired device |
 | GET | `/capabilities` | Server identity, features, `chunkLimitBytes` (4 MiB), disk totals, `drives`, `preferredDrive` |

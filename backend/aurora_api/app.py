@@ -16,7 +16,16 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from aurora_services import automation, chronicle_link, metrics, platform_info, push, storage as storage_service, updater
+from aurora_services import (
+    automation,
+    chronicle_link,
+    chronicle_mdns,
+    metrics,
+    platform_info,
+    push,
+    storage as storage_service,
+    updater,
+)
 
 from . import db, errors
 from .config import APP_NAME, APP_VERSION, API_PREFIX, Settings, ensure_directories, load_settings
@@ -189,6 +198,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         link = chronicle_link.ChronicleLink(settings)
         link.start()
         app.state.chronicle_link = link
+        # Announces _aurora._tcp and _chronicle._tcp on the LAN as the service
+        # user, so the phone finds Aurora even after a wireless update that
+        # cannot write /etc/avahi/services. Skipped when Avahi already serves it.
+        mdns = chronicle_mdns.ChronicleMdns(settings)
+        mdns.start()
+        app.state.chronicle_mdns = mdns
         automation.seed_defaults(settings)
         with db.session(settings) as conn:
             if not db.get_setting(conn, "system.welcome_sent", False):
@@ -205,6 +220,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             yield
         finally:
+            mdns.stop()
             link.stop()
             app.state.push.stop()
             auto_mounter.stop()
@@ -229,6 +245,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.auto_mounter = None
     app.state.push = None
     app.state.chronicle_link = None
+    app.state.chronicle_mdns = None
 
     errors.install(app)
 

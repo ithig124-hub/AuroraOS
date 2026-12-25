@@ -36,7 +36,7 @@ from pathlib import Path
 
 from aurora_api import db
 from aurora_api.config import Settings
-from aurora_services import chronicle
+from aurora_services import chronicle, chronicle_mdns
 
 log = logging.getLogger("aurora.chronicle_link")
 
@@ -223,6 +223,39 @@ def _message(state: dict) -> str:
     )
 
 
+def with_live_devices(settings: Settings, document: dict) -> dict:
+    """Merge fresh device presence into a status document.
+
+    The background loop stores a snapshot every few seconds; a phone that just
+    called the API is connected now, not at the next loop tick.
+    """
+    result = dict(document)
+    try:
+        devices = chronicle.list_devices(settings)
+    except Exception:  # noqa: BLE001 - status must still answer
+        devices = list(result.get("devices") or [])
+    result["devices"] = devices
+    result["paired"] = bool(devices)
+    online = next((item for item in devices if item.get("online")), None)
+    if online is not None:
+        result.update({
+            "connected": True,
+            "status": "connected",
+            "mode": "device",
+            "device": online,
+        })
+        result["message"] = _message(result)
+    elif result.get("mode") == "device":
+        result.update({
+            "connected": False,
+            "status": "waiting",
+            "mode": None,
+            "device": None,
+        })
+        result["message"] = _message(result)
+    return result
+
+
 def waiting_state(settings: Settings) -> dict:
     """A harmless state before the monitor has run its first check."""
     return {
@@ -405,6 +438,8 @@ def public_status(settings: Settings, state: dict) -> dict:
         if mdns not in urls:
             urls.append(mdns)
     pairing_required = bool((os.environ.get("AURORA_CHRONICLE_PAIR_CODE") or "").strip())
+    mdns_info = chronicle_mdns.advertiser_status()
+    advertised_hosts = mdns_info.get("hostnames") or ([f"{hostname}.local"] if hostname else [])
     result = dict(state)
     for key in ("devices", "urls"):
         if not isinstance(result.get(key), list):
@@ -425,7 +460,17 @@ def public_status(settings: Settings, state: dict) -> dict:
                     if pairing_required
                     else "Type any invite code, for example aurora."
                 ),
-                "qr": {"url": urls[0] if urls else f"{scheme}://{hostname}.local:{port}", "invite": ""},
+                "qr": {
+                    "url": urls[0] if urls else f"{scheme}://{hostname}.local:{port}",
+                    "invite": "" if pairing_required else "aurora",
+                },
+            },
+            "discovery": {
+                "hostnames": list(advertised_hosts),
+                "services": list(mdns_info.get("services") or ["_aurora._tcp", "_chronicle._tcp"]),
+                "port": port,
+                "advertised": bool(mdns_info.get("running")),
+                "reason": str(mdns_info.get("reason") or ""),
             },
             "checkedNow": _now_iso(),
         }

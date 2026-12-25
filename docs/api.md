@@ -295,29 +295,40 @@ addresses, ARP neighbours and mDNS-advertised `_chronicle._tcp` services for
 typed into Aurora. While Chronicle is absent the state says so and the loop
 keeps trying (every 8 seconds).
 
-Same-Wi-Fi pairing: Aurora offers a short-lived (10 minute) one-time pair
-request. `GET /pair-request` returns it, and creates one when no paired phone
-is connected and the last request was not declined in the past 45 seconds.
-The Chronicle 1.2.0 app finds Aurora by mDNS (`_aurora._tcp`,
-`_chronicle._tcp`) or `http://homecloud.local:8788`, polls that route, shows a
-notification and a Connect prompt, and accepts by calling `/devices/pair`
-with `requestId` + `pairToken` and no invite code. `POST /pair-request` sends
-a fresh request from the Chronicle page. If `AURORA_CHRONICLE_PAIR_CODE` is
-set, its code is still required (`codeRequired: true`).
+Same-Wi-Fi pairing (1.0.9): the unpaired Chronicle app finds Aurora by mDNS
+(`_aurora._tcp`, `_chronicle._tcp`, announced by the API as the ordinary
+service user, or by Avahi when its service file is active) or by a typed
+address such as `http://homecloud.local:8788` or `http://<pi-ip>:8788`. Its
+poll of `GET /pair-request` creates a short-lived (10 minute) one-time request
+with `source: "phone"` and `approved: false` when no paired phone is online
+and the last request was not declined in the past 45 seconds. The Aurora
+Chronicle page polls `GET /pair-request/incoming`, shows the phone request with
+**Accept phone** / **Decline**, and Accept calls `POST /pair-request/accept`.
+Until accepted, `POST /devices/pair` with the request token returns
+`409 pair_request_pending` with a clear message; after Accept it issues the
+device token with no invite code. `POST /pair-request` sends a fresh
+preapproved (`source: "dashboard"`) offer from the page. Manual pairing with a
+typed invite code still works. Accepted phones are remembered in
+`chronicle_devices`: each API call with `Authorization: Bearer <deviceToken>`
+marks the phone online, so it reconnects with no new request and no second
+Accept. If `AURORA_CHRONICLE_PAIR_CODE` is set, its code is still required
+(`codeRequired: true`).
 
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/health` | Service identity for the pairing check (no auth) |
-| GET | `/status` | Auto-connect state: `connected`, `status`, `mode`, `device`, `message`, `attempts`, `checkedAt`, `urls`, `pairing` (no auth) |
+| GET | `/status` | Auto-connect state: `connected`, `status`, `mode`, `device`, `message`, `attempts`, `checkedAt`, `urls`, `pairing`, `discovery` (mDNS hostnames, service types, port, whether the responder is advertising) (no auth) |
 | POST | `/status/check` | Run a discovery and presence check now; returns the same shape |
 | GET | `/devices` | Paired devices with `online`, `lastSeenAt` and `lastIp` |
 | POST | `/devices/{id}/revoke` | Forget a paired device |
 | GET | `/capabilities` | Server ID/name, features, chunk limit (4 MiB), disk totals (of the preferred drive when one is connected) |
 | GET | `/drives` | Connected drives that can take uploads, preferred drive first: `{drives: [{id, label, preferred, readOnly, writable, totalBytes, freeBytes}], preferred, configuredNames}` |
-| GET | `/pair-request` | Open same-Wi-Fi pair request; creates one automatically when no phone is connected (no auth). Returns `pending`, `requestId`, `pairToken`, `state`, `reason`, `expiresAt`, `codeRequired`, `paired`, `connected` |
-| POST | `/pair-request` | Send a fresh pair request now |
-| POST | `/pair-request/decline` | Phone declines `{requestId}`; `pending` stays false for 45 seconds |
-| POST | `/devices/pair` | Body `{inviteCode, deviceLabel, platform, appVersion, requestId?, pairToken?}`; the request token replaces the invite code for same-Wi-Fi pairing. Returns `deviceId`, `deviceToken`, `requestId` |
+| GET | `/pair-request` | Phone polls for an open pair request; creates a `source: "phone"` request when needed (no auth). Optional query: `deviceLabel`, `platform`, `appVersion`. Returns `pending`, `requestId`, `pairToken`, `state`, `reason`, `source`, `deviceLabel`, `platform`, `appVersion`, `requesterIp`, `approved`, `approvedAt`, `requiresApproval`, `expiresAt`, `codeRequired`, `paired`, `connected` |
+| GET | `/pair-request/incoming` | Latest open request for the Aurora page; never creates one |
+| POST | `/pair-request` | Send a fresh preapproved request from the Aurora page (`source: "dashboard"`) |
+| POST | `/pair-request/accept` | Aurora owner accepts a request `{requestId}`; returns `{ok, approved, ...request}`. Pairing an unapproved `phone` request is `409 pair_request_pending` |
+| POST | `/pair-request/decline` | Decline `{requestId}`; `pending` stays false for 45 seconds |
+| POST | `/devices/pair` | Body `{inviteCode, deviceLabel, platform, appVersion, requestId?, pairToken?}`; the request token replaces the invite code for same-Wi-Fi pairing after Aurora accepts the request. Returns `deviceId`, `deviceToken`, `requestId` |
 | GET | `/items?parentId=&cursor=&query=&filter=&limit=` | Items; `filter` is `image`, `video`, `folder` or `file`. Photo/video and search requests cover the whole archive; a plain listing covers one folder |
 | GET | `/items/{id}/content` | Original bytes (files only) |
 | GET | `/items/{id}/thumbnail` | JPEG thumbnail for an image item |

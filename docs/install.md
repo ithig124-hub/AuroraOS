@@ -304,7 +304,14 @@ Do **not** forward port 8788 from the internet. HTTP is unencrypted.
 ## Web name (mDNS)
 
 `deploy/setup.sh` names the machine `homecloud`, so `http://homecloud.local:8788/`
-works from Windows, macOS, Linux and phones without editing a hosts file. To do
+works from Windows, macOS, Linux and phones without editing a hosts file.
+Aurora also advertises `_aurora._tcp` and `_chronicle._tcp` for the Chronicle
+phone app. `deploy/install.sh` and `deploy/update.sh` install the Avahi service
+file; when it is absent (for example after a wireless Update Centre update,
+which cannot write `/etc/avahi/services`) the API announces the same services
+itself from a small mDNS responder on UDP 5353 as the ordinary `aurora` user.
+No root and no extra package are needed. Set `AURORA_CHRONICLE_MDNS=0` to turn
+it off, or `AURORA_MDNS_HOSTNAMES` to choose the advertised host names. To do
 it yourself, or to change the name later:
 
 ```bash
@@ -322,6 +329,23 @@ sudo AURORA_HOSTNAME=attic bash deploy/setup.sh   # -> attic.local
 If a device does not resolve `.local`, use the IP address or add a DNS entry on
 your router. The in-app **Settings → Account → Site name** is different: it
 renames the sidebar wordmark and browser tab, not the address.
+
+## Chronicle phone pairing (1.0.9)
+
+1. On the Pi, update to 1.0.9 from **Settings → Update Centre → Check for updates → Install** in the Aurora browser page. That replaces `backend`, `migrations`, `frontend/dist` and `VERSION` as the `aurora` user; the helper and systemd units are unchanged since 1.0.6. The 012 migration runs by itself at startup. If Update Centre reports a problem, unzip the ZIP and run `sudo bash deploy/update.sh` from `aurora-1.0.9`.
+2. Install **Chronicle 1.3.0** on the phone. Do not use the 25 Dec 2026 1.2.0 build: it has `usesCleartextTraffic=false` and no auto-pairing, so Android blocks plain `http://` to the Pi.
+3. Put the phone and the Pi on the same Wi-Fi. Open **Aurora → Chronicle** and open Chronicle on the phone. The phone asks Aurora to pair; the request appears on the Aurora page with the phone name or IP and an **Accept phone** button.
+4. Tap **Accept phone** on Aurora, then tap **Connect** in Chronicle. The phone pairs with no typed code, saves its token, and shows as connected in Aurora. Next time it opens, it reconnects with its saved token and no second Accept.
+5. If discovery does not find the Pi, type the address from Aurora's Chronicle page (`http://homecloud.local:8788` or `http://<pi-ip>:8788`). Pairing by hand needs an invite code: type `aurora` unless `AURORA_CHRONICLE_PAIR_CODE` is set. **Forget** on the phone in Aurora revokes it.
+
+Troubleshooting from a browser or a shell on the LAN:
+
+```bash
+curl -s http://<pi-ip>:8788/api/chronicle/v1/health
+curl -s http://<pi-ip>:8788/api/chronicle/v1/status   # discovery.advertised, urls, paired
+```
+
+If `discovery.advertised` is false and `discovery.reason` is `avahi-service`, Avahi is already announcing the services. If the phone still cannot connect, check that the Pi answers on port 8788 from another device and that the router does not isolate Wi-Fi clients.
 
 ## HTTPS
 
@@ -434,6 +458,8 @@ other two causes before anything is replaced:
   `ProtectSystem=`, `ProtectHome=`, `PrivateTmp=`, `ProtectKernelTunables=` or
   `ProtectControlGroups=`. The drop-in restores the private mount namespace the
   shipped unit avoids, and the unit file itself still looks correct.
+
+For 1.0.9 (from 1.0.6, 1.0.7 or 1.0.8) you can also use **Settings → Update Centre → Check for updates → Install** in the browser; it replaces the same app files (`backend`, `migrations`, `frontend/dist`, `VERSION`) as the `aurora` user and restarts the API. Use the manual command below when Update Centre reports a problem or the Pi is still on 1.0.5 or older.
 
 `sudo ./deploy/update.sh` refuses to install with a stale frontend build or a
 sandboxing drop-in, checks that the backend still imports before restarting

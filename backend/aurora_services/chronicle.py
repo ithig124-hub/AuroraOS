@@ -238,6 +238,14 @@ def _empty_pair_request(reason: str = "none") -> dict:
         "expiresAt": None,
         "expiresInSeconds": 0,
         "reason": reason,
+        "source": "",
+        "deviceLabel": "",
+        "platform": "",
+        "appVersion": "",
+        "requesterIp": "",
+        "approved": False,
+        "approvedAt": None,
+        "requiresApproval": False,
     }
 
 
@@ -245,6 +253,12 @@ def _pair_request_public(row: dict) -> dict:
     now = time.time()
     expires = float(row["expires_at"])
     pending = row["state"] == "pending" and expires > now
+    source = str(row.get("source") or "auto")
+    approved_at = row.get("approved_at")
+    # Only a request that the phone itself asked for (source 'phone') waits for
+    # the owner's Accept on the Aurora page. A request Aurora offered from the
+    # dashboard is accepted on Aurora already, and old rows stay compatible.
+    approved = bool(approved_at) or source != "phone"
     return {
         "pending": pending,
         "requestId": row["id"],
@@ -254,6 +268,14 @@ def _pair_request_public(row: dict) -> dict:
         "expiresAt": int(expires),
         "expiresInSeconds": max(0, int(expires - now)),
         "reason": "waiting" if pending else row["state"],
+        "source": source,
+        "deviceLabel": str(row.get("device_label") or ""),
+        "platform": str(row.get("platform") or ""),
+        "appVersion": str(row.get("app_version") or ""),
+        "requesterIp": str(row.get("requester_ip") or ""),
+        "approved": bool(approved),
+        "approvedAt": approved_at,
+        "requiresApproval": source == "phone",
     }
 
 
@@ -266,18 +288,36 @@ def _expire_pair_requests(conn, now_epoch: float) -> None:
 
 
 def create_pair_request(
-    settings: Settings, *, source: str = "auto", ttl_seconds: int = PAIR_REQUEST_TTL_SECONDS
+    settings: Settings,
+    *,
+    source: str = "auto",
+    ttl_seconds: int = PAIR_REQUEST_TTL_SECONDS,
+    device_label: str = "",
+    platform: str = "",
+    app_version: str = "",
+    client_ip: str = "",
 ) -> dict:
-    """Offer a fresh one-time pairing request that a phone on the LAN can accept."""
+    """Offer a fresh one-time pairing request that a phone on the LAN can accept.
+
+    A request created because a phone asked to pair (source 'phone') starts
+    unapproved; the Aurora page shows it with an Accept button. A request the
+    owner sends from the Aurora dashboard (source 'dashboard') is preapproved.
+    """
     now_epoch = time.time()
     request_id = "prq-" + uuid.uuid4().hex[:16]
     token = secrets.token_urlsafe(24)
+    stamp = db.utcnow()
+    approved_at = stamp if source == "dashboard" else None
+    approved_by = "local" if approved_at else ""
     with db.session(settings) as conn:
         _expire_pair_requests(conn, now_epoch)
         conn.execute(
-            "INSERT INTO chronicle_pair_requests(id, token, state, created_at, expires_at, source) "
-            "VALUES (?,?,?,?,?,?)",
-            (request_id, token, "pending", db.utcnow(), now_epoch + ttl_seconds, source[:40]),
+            "INSERT INTO chronicle_pair_requests(id, token, state, created_at, expires_at, source, "
+            "device_label, platform, app_version, requester_ip, approved_at, approved_by) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (request_id, token, "pending", stamp, now_epoch + ttl_seconds, source[:40],
+             str(device_label or "")[:120], str(platform or "")[:40], str(app_version or "")[:40],
+             str(client_ip or "")[:64], approved_at, approved_by),
         )
         row = conn.execute("SELECT * FROM chronicle_pair_requests WHERE id = ?", (request_id,)).fetchone()
     _audit(settings, "local", "chronicle.pair_request", request_id, source[:60])
@@ -293,7 +333,28 @@ def latest_pair_request(settings: Settings) -> dict | None:
     return dict(row) if row is not None else None
 
 
-def pending_pair_request(settings: Settings, *, auto: bool = True, paired_online: bool = False) -> dict:
+def peek_pair_request(settings: Settings) -> dict:
+    """Latest open request for the Aurora page. Never creates a request."""
+    latest = latest_pair_request(settings)
+    if latest is None:
+        return _empty_pair_request("none")
+    public = _pair_request_public(latest)
+    if public["pending"]:
+        return public
+    return _empty_pair_request(str(latest.get("state") or "none"))
+
+
+def pending_pair_request(
+    settings: Settings,
+    *,
+    auto: bool = True,
+    paired_online: bool = False,
+    source: str = "auto",
+    device_label: str = "",
+    platform: str = "",
+    app_version: str = "",
+    client_ip: str = "",
+) -> dict:
     """Return the open pair request, creating one when a phone may be waiting.
 
     A request is only offered automatically when no paired phone is connected
@@ -317,7 +378,43 @@ def pending_pair_request(settings: Settings, *, auto: bool = True, paired_online
             declined_epoch = 0.0
         if now_epoch - declined_epoch < PAIR_DECLINE_COOLDOWN_SECONDS:
             return _empty_pair_request("declined")
-    return create_pair_request(settings, source="auto")
+    return create_pair_request(
+        settings,
+        source=source,
+        device_label=device_label,
+        platform=platform,
+        app_version=app_version,
+        client_ip=client_ip,
+    )
+
+
+def approve_pair_request(settings: Settings, request_id: str = "") -> dict:
+    """Accept an incoming phone pair request on the Aurora page."""
+    request_id = (request_id or "").strip()
+    stamp = db.utcnow()
+    with db.session(settings) as conn:
+        _expire_pair_requests(conn, time.time())
+        if request_id:
+            row = conn.execute(
+                "SELECT * FROM chronicle_pair_requests WHERE id = ? AND state = 'pending'", (request_id,)
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT * FROM chronicle_pair_requests WHERE state = 'pending' "
+                "ORDER BY created_at DESC, rowid DESC LIMIT 1"
+            ).fetchone()
+        if row is None:
+            return {"ok": True, "approved": False}
+        if not row["approved_at"]:
+            conn.execute(
+                "UPDATE chronicle_pair_requests SET approved_at = ?, approved_by = ? WHERE id = ?",
+                (stamp, "local", row["id"]),
+            )
+        row = conn.execute("SELECT * FROM chronicle_pair_requests WHERE id = ?", (row["id"],)).fetchone()
+    _audit(settings, "local", "chronicle.pair_approve", row["id"], str(row["device_label"] or ""))
+    result = _pair_request_public(dict(row))
+    result.update({"ok": True, "approved": True})
+    return result
 
 
 def decline_pair_request(settings: Settings, request_id: str = "") -> dict:
@@ -384,6 +481,15 @@ def pair(settings: Settings, payload: dict, client_ip: str = "") -> dict:
     # any non-empty code in the manual flow) pairs the device.
     if expected and invite != expected:
         raise ChronicleError("invalid_invite", "That invite code is not correct.", 401)
+    if request_row is not None:
+        source = str(request_row.get("source") or "auto")
+        if source == "phone" and not request_row.get("approved_at"):
+            raise ChronicleError(
+                "pair_request_pending",
+                "Aurora has not accepted this phone yet. Open Aurora, go to Chronicle, "
+                "tap Accept phone, then tap Connect again.",
+                409,
+            )
     device_id = "dev-" + uuid.uuid4().hex[:12]
     token = secrets.token_urlsafe(32)
     now = db.utcnow()

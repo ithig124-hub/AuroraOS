@@ -40,6 +40,14 @@ export type ChronicleStatus = {
   port: number;
   urls: string[];
   pairing: { required: boolean; hint: string; qr: { url: string; invite: string } };
+  discovery: {
+    hostnames: string[];
+    services: string[];
+    port: number;
+    advertised: boolean;
+    reason: string;
+    addresses: string[];
+  };
 };
 
 export type ChroniclePairRequest = {
@@ -56,6 +64,14 @@ export type ChroniclePairRequest = {
   codeRequired: boolean;
   paired: boolean;
   connected: boolean;
+  source: string;
+  deviceLabel: string;
+  platform: string;
+  appVersion: string;
+  requesterIp: string;
+  approved: boolean;
+  approvedAt: string | null;
+  requiresApproval: boolean;
 };
 
 export function normalisePairRequest(payload: unknown): ChroniclePairRequest {
@@ -74,6 +90,14 @@ export function normalisePairRequest(payload: unknown): ChroniclePairRequest {
     codeRequired: Boolean(raw.codeRequired),
     paired: Boolean(raw.paired),
     connected: Boolean(raw.connected),
+    source: asString(raw.source),
+    deviceLabel: asString(raw.deviceLabel),
+    platform: asString(raw.platform),
+    appVersion: asString(raw.appVersion),
+    requesterIp: asString(raw.requesterIp),
+    approved: Boolean(raw.approved),
+    approvedAt: asString(raw.approvedAt) || null,
+    requiresApproval: Boolean(raw.requiresApproval),
   };
 }
 
@@ -157,6 +181,7 @@ export function normaliseChronicleStatus(payload: unknown): ChronicleStatus {
   const mode: ChronicleStatus["mode"] =
     raw.mode === "device" || raw.mode === "lan" ? raw.mode : connected ? (rawDevice ? "device" : "lan") : null;
   const urls = (Array.isArray(raw.urls) ? raw.urls : []).filter((item): item is string => typeof item === "string");
+  const discovery = asRecord(raw.discovery);
   return {
     connected,
     status: connected ? "connected" : "waiting",
@@ -182,6 +207,20 @@ export function normaliseChronicleStatus(payload: unknown): ChronicleStatus {
       required: Boolean(pairing.required),
       hint: asString(pairing.hint, "Type any invite code, for example aurora."),
       qr: { url: asString(qr.url), invite: asString(qr.invite) },
+    },
+    discovery: {
+      hostnames: (Array.isArray(discovery.hostnames) ? discovery.hostnames : []).filter(
+        (item): item is string => typeof item === "string",
+      ),
+      services: (Array.isArray(discovery.services) ? discovery.services : []).filter(
+        (item): item is string => typeof item === "string",
+      ),
+      port: asNumber(discovery.port, 8788),
+      advertised: Boolean(discovery.advertised),
+      reason: asString(discovery.reason),
+      addresses: (Array.isArray(discovery.addresses) ? discovery.addresses : []).filter(
+        (item): item is string => typeof item === "string",
+      ),
     },
   };
 }

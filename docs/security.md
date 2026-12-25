@@ -12,6 +12,7 @@
 | Adversary / failure | Mitigation |
 | --- | --- |
 | Anyone who can reach the port | **Accepted by design.** This build has no login, so the network is the boundary. Bind to a trusted LAN, keep the port closed at the router, use `AURORA_BIND=127.0.0.1` for local-only use, and never publish it through a tunnel or port forward. |
+| Pairing a phone on the LAN | A phone pair request is held with `409 pair_request_pending` until the owner taps **Accept phone** on the Aurora Chronicle page. Accepted phones get a random 32-byte token stored in Android Keystore; **Forget** revokes it. The mDNS responder runs as the unprivileged `aurora` user, answers only service/address queries and sends no files or state. |
 | Malicious web page in your browser (CSRF) | Cross-origin requests and `sec-fetch-site: cross-site` writes are rejected, so another site cannot drive the API through your browser. This does not protect against a client that talks to the API directly. |
 | Malicious browser extension or page reading the dashboard | The SPA has a strict CSP, React escaping and no secrets to steal. Anyone with the URL can read the same data directly. |
 | Path traversal / symlink escape in the Vault | Paths are canonicalised and must remain inside a configured root; symlinks are resolved and blocked if they point outside; `..`, absolute paths and NUL bytes are rejected. Root ids are resolved server-side to a known list. |
