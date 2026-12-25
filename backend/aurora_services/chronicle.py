@@ -1,0 +1,889 @@
+"""Chronicle v1: the Android companion's archive, verified on the server.
+
+The phone uploads in chunks to a temporary part file. Nothing is accepted as a
+backup until commit re-reads the whole file, hashes it, and the SHA-256 matches
+the digest the phone declared. Only then does an item appear in the archive and
+only then is ``verified`` true.
+
+Files live under ``<data_dir>/chronicle/files/<item_id>``; the phone never sends
+a path. Trash is a soft flag, and emptying the trash deletes Aurora's own copy
+only. Phone originals are never touched by this server.
+"""
+
+from __future__ import annotations
+
+import calendar
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import time
+import uuid
+from pathlib import Path
+
+from aurora_api import db
+from aurora_api.config import Settings
+
+API_VERSION = "v1"
+SERVICE_NAME = "chronicle"
+CHUNK_LIMIT_BYTES = 4 * 1024 * 1024
+UPLOAD_TTL_SECONDS = 24 * 3600
+# A paired phone counts as connected while it called the API within this window.
+ONLINE_WINDOW_SECONDS = 90
+# Same-Wi-Fi pairing: a request lives this long, and a declined phone is not
+# asked again for a short while.
+PAIR_REQUEST_TTL_SECONDS = 600
+PAIR_DECLINE_COOLDOWN_SECONDS = 45
+MAX_NAME = 255
+MAX_TAGS = 32
+MAX_TAG_LENGTH = 64
+MAX_QUERY = 120
+THUMB_SIZE = (480, 480)
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+NAME_RE = re.compile(r"^[^/\\\x00]{1,255}$")
+FILTERS = {"", "image", "video", "folder", "file"}
+
+
+class ChronicleError(RuntimeError):
+    def __init__(self, code: str, message: str, status: int = 400):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status = status
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _base_dir(settings: Settings) -> Path:
+    return settings.data_dir / "chronicle"
+
+
+def _files_dir(settings: Settings) -> Path:
+    return _base_dir(settings) / "files"
+
+
+def _uploads_dir(settings: Settings) -> Path:
+    return _base_dir(settings) / "uploads"
+
+
+def _thumbs_dir(settings: Settings) -> Path:
+    return _base_dir(settings) / "thumbs"
+
+
+def ensure_dirs(settings: Settings) -> None:
+    for path in (_base_dir(settings), _files_dir(settings), _uploads_dir(settings), _thumbs_dir(settings)):
+        path.mkdir(parents=True, exist_ok=True)
+
+
+def _audit(settings: Settings, actor: str, action: str, target: str, detail: str = "") -> None:
+    with db.session(settings) as conn:
+        db.audit(conn, actor, action, target[:300], "ok", detail[:300])
+
+
+# ---------- Identity ----------
+
+def _identity(settings: Settings) -> tuple[str, str]:
+    with db.session(settings) as conn:
+        server_id = db.get_setting(conn, "chronicle.server_id", "")
+        if not server_id:
+            server_id = "aurora-" + uuid.uuid4().hex[:12]
+            db.set_setting(conn, "chronicle.server_id", server_id)
+        server_name = db.get_setting(conn, "chronicle.server_name", "AuroraOS")
+    return str(server_id), str(server_name or "AuroraOS")
+
+
+def health(settings: Settings) -> dict:
+    server_id, server_name = _identity(settings)
+    return {
+        "status": "ok",
+        "service": SERVICE_NAME,
+        "apiVersion": API_VERSION,
+        "serverId": server_id,
+        "serverName": server_name,
+    }
+
+
+def capabilities(settings: Settings) -> dict:
+    server_id, server_name = _identity(settings)
+    ensure_dirs(settings)
+    try:
+        usage = shutil.disk_usage(settings.data_dir)
+        quota, used, free = usage.total, usage.used, usage.free
+    except OSError:
+        quota = used = free = None
+    return {
+        "apiVersion": API_VERSION,
+        "serverId": server_id,
+        "serverName": server_name,
+        "features": ["upload", "chunks", "verify", "thumbnails", "folders", "albums", "tags", "trash"],
+        "chunkLimitBytes": CHUNK_LIMIT_BYTES,
+        "maxUploadBytes": settings.max_upload_bytes,
+        "quotaBytes": quota,
+        "usedBytes": used,
+        "freeBytes": free,
+        "serverTime": _now_ms(),
+    }
+
+
+def _empty_pair_request(reason: str = "none") -> dict:
+    return {
+        "pending": False,
+        "requestId": None,
+        "pairToken": None,
+        "state": reason if reason != "waiting" else "none",
+        "createdAt": None,
+        "expiresAt": None,
+        "expiresInSeconds": 0,
+        "reason": reason,
+    }
+
+
+def _pair_request_public(row: dict) -> dict:
+    now = time.time()
+    expires = float(row["expires_at"])
+    pending = row["state"] == "pending" and expires > now
+    return {
+        "pending": pending,
+        "requestId": row["id"],
+        "pairToken": row["token"] if pending else None,
+        "state": row["state"],
+        "createdAt": row["created_at"],
+        "expiresAt": int(expires),
+        "expiresInSeconds": max(0, int(expires - now)),
+        "reason": "waiting" if pending else row["state"],
+    }
+
+
+def _expire_pair_requests(conn, now_epoch: float) -> None:
+    conn.execute(
+        "UPDATE chronicle_pair_requests SET state = 'expired' "
+        "WHERE state = 'pending' AND expires_at <= ?",
+        (now_epoch,),
+    )
+
+
+def create_pair_request(
+    settings: Settings, *, source: str = "auto", ttl_seconds: int = PAIR_REQUEST_TTL_SECONDS
+) -> dict:
+    """Offer a fresh one-time pairing request that a phone on the LAN can accept."""
+    now_epoch = time.time()
+    request_id = "prq-" + uuid.uuid4().hex[:16]
+    token = secrets.token_urlsafe(24)
+    with db.session(settings) as conn:
+        _expire_pair_requests(conn, now_epoch)
+        conn.execute(
+            "INSERT INTO chronicle_pair_requests(id, token, state, created_at, expires_at, source) "
+            "VALUES (?,?,?,?,?,?)",
+            (request_id, token, "pending", db.utcnow(), now_epoch + ttl_seconds, source[:40]),
+        )
+        row = conn.execute("SELECT * FROM chronicle_pair_requests WHERE id = ?", (request_id,)).fetchone()
+    _audit(settings, "local", "chronicle.pair_request", request_id, source[:60])
+    return _pair_request_public(dict(row))
+
+
+def latest_pair_request(settings: Settings) -> dict | None:
+    with db.session(settings) as conn:
+        _expire_pair_requests(conn, time.time())
+        row = conn.execute(
+            "SELECT * FROM chronicle_pair_requests ORDER BY created_at DESC, rowid DESC LIMIT 1"
+        ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def pending_pair_request(settings: Settings, *, auto: bool = True, paired_online: bool = False) -> dict:
+    """Return the open pair request, creating one when a phone may be waiting.
+
+    A request is only offered automatically when no paired phone is connected
+    to Aurora right now. A request the user declined is not re-offered during
+    the short cooldown.
+    """
+    now_epoch = time.time()
+    latest = latest_pair_request(settings)
+    if latest and latest["state"] == "pending" and float(latest["expires_at"]) > now_epoch:
+        return _pair_request_public(latest)
+    if not auto:
+        return _empty_pair_request("none")
+    if paired_online:
+        return _empty_pair_request("already_connected")
+    if latest and latest["state"] == "declined":
+        try:
+            declined_epoch = calendar.timegm(
+                time.strptime(str(latest.get("responded_at") or ""), "%Y-%m-%dT%H:%M:%SZ")
+            )
+        except (ValueError, TypeError):
+            declined_epoch = 0.0
+        if now_epoch - declined_epoch < PAIR_DECLINE_COOLDOWN_SECONDS:
+            return _empty_pair_request("declined")
+    return create_pair_request(settings, source="auto")
+
+
+def decline_pair_request(settings: Settings, request_id: str = "") -> dict:
+    request_id = (request_id or "").strip()
+    now = db.utcnow()
+    with db.session(settings) as conn:
+        _expire_pair_requests(conn, time.time())
+        if request_id:
+            row = conn.execute(
+                "SELECT * FROM chronicle_pair_requests WHERE id = ? AND state = 'pending'", (request_id,)
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT * FROM chronicle_pair_requests WHERE state = 'pending' "
+                "ORDER BY created_at DESC, rowid DESC LIMIT 1"
+            ).fetchone()
+        if row is None:
+            return {"ok": True, "declined": False}
+        conn.execute(
+            "UPDATE chronicle_pair_requests SET state = 'declined', responded_at = ? WHERE id = ?",
+            (now, row["id"]),
+        )
+    _audit(settings, "local", "chronicle.pair_decline", row["id"], "")
+    return {"ok": True, "declined": True, "requestId": row["id"]}
+
+
+def pair(settings: Settings, payload: dict, client_ip: str = "") -> dict:
+    invite = str(payload.get("inviteCode") or "").strip()
+    request_id = str(payload.get("requestId") or "").strip()[:80]
+    pair_token = str(payload.get("pairToken") or "").strip()[:200]
+    label = str(payload.get("deviceLabel") or "").strip()[:120] or "Android device"
+    platform = str(payload.get("platform") or "android").strip()[:40] or "android"
+    app_version = str(payload.get("appVersion") or "").strip()[:40]
+    expected = (os.environ.get("AURORA_CHRONICLE_PAIR_CODE") or "").strip()
+    request_row: dict | None = None
+    if request_id or pair_token:
+        # Same-Wi-Fi pairing: the phone accepts the request Aurora offered.
+        now_epoch = time.time()
+        with db.session(settings) as conn:
+            _expire_pair_requests(conn, now_epoch)
+            row = None
+            if request_id:
+                row = conn.execute(
+                    "SELECT * FROM chronicle_pair_requests WHERE id = ?", (request_id,)
+                ).fetchone()
+            elif pair_token:
+                row = conn.execute(
+                    "SELECT * FROM chronicle_pair_requests WHERE token = ?", (pair_token,)
+                ).fetchone()
+            if row is not None and pair_token and row["token"] != pair_token:
+                row = None
+            if row is not None and row["state"] == "pending" and float(row["expires_at"]) > now_epoch:
+                request_row = dict(row)
+        if request_row is None:
+            raise ChronicleError(
+                "pair_request_expired",
+                "That pairing request has expired. Wait for Aurora to send a new one.",
+                409,
+            )
+    if request_row is None and not invite:
+        raise ChronicleError("invite_required", "Enter an invite code to pair this device.")
+    # Aurora has no login: the LAN is trusted. If the owner sets a pairing code
+    # in the server environment, it must match; otherwise a request token (or
+    # any non-empty code in the manual flow) pairs the device.
+    if expected and invite != expected:
+        raise ChronicleError("invalid_invite", "That invite code is not correct.", 401)
+    device_id = "dev-" + uuid.uuid4().hex[:12]
+    token = secrets.token_urlsafe(32)
+    now = db.utcnow()
+    with db.session(settings) as conn:
+        conn.execute(
+            "INSERT INTO chronicle_devices(id, label, platform, app_version, token, created_at, last_seen_at, last_ip) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (device_id, label, platform, app_version, token, now, now, client_ip or ""),
+        )
+        if request_row is not None:
+            conn.execute(
+                "UPDATE chronicle_pair_requests SET state = 'accepted', responded_at = ?, "
+                "device_id = ?, device_label = ? WHERE id = ?",
+                (now, device_id, label, request_row["id"]),
+            )
+    server_id, server_name = _identity(settings)
+    _audit(settings, "local", "chronicle.pair", device_id, f"{label} ({platform})")
+    return {
+        "deviceId": device_id,
+        "deviceToken": token,
+        "serverId": server_id,
+        "serverName": server_name,
+        "expiresAt": None,
+        "requestId": request_row["id"] if request_row is not None else None,
+    }
+
+
+def touch_device(settings: Settings, token: str, client_ip: str = "") -> bool:
+    """Record that a paired phone just called the Chronicle API.
+
+    The token is the device's own secret from pairing. Unknown tokens are
+    ignored (Aurora trusts the LAN for access, but only a paired device count
+    as "connected").
+    """
+    token = (token or "").strip()
+    if not token:
+        return False
+    now = db.utcnow()
+    with db.session(settings) as conn:
+        row = conn.execute("SELECT id FROM chronicle_devices WHERE token = ?", (token,)).fetchone()
+        if row is None:
+            return False
+        conn.execute(
+            "UPDATE chronicle_devices SET last_seen_at = ?, last_ip = ? WHERE id = ?",
+            (now, (client_ip or "")[:64], row["id"]),
+        )
+    return True
+
+
+def _device_public(row, *, now_epoch: float | None = None) -> dict:
+    now_epoch = time.time() if now_epoch is None else now_epoch
+    try:
+        stamp = time.strptime(str(row["last_seen_at"]), "%Y-%m-%dT%H:%M:%SZ")
+        seen_epoch = calendar.timegm(stamp)
+    except (ValueError, TypeError):
+        seen_epoch = 0.0
+    return {
+        "id": row["id"],
+        "label": row["label"],
+        "platform": row["platform"],
+        "appVersion": row["app_version"],
+        "lastIp": row["last_ip"] if "last_ip" in row.keys() else "",
+        "createdAt": row["created_at"],
+        "lastSeenAt": row["last_seen_at"],
+        "online": (now_epoch - seen_epoch) <= ONLINE_WINDOW_SECONDS,
+    }
+
+
+def list_devices(settings: Settings) -> list[dict]:
+    with db.session(settings) as conn:
+        rows = conn.execute(
+            "SELECT * FROM chronicle_devices ORDER BY last_seen_at DESC, created_at DESC"
+        ).fetchall()
+    now_epoch = time.time()
+    return [_device_public(row, now_epoch=now_epoch) for row in rows]
+
+
+def revoke_device(settings: Settings, device_id: str, actor: str = "local") -> bool:
+    with db.session(settings) as conn:
+        row = conn.execute("SELECT id, label FROM chronicle_devices WHERE id = ?", (device_id,)).fetchone()
+        if row is None:
+            return False
+        conn.execute("DELETE FROM chronicle_devices WHERE id = ?", (device_id,))
+    _audit(settings, actor, "chronicle.device.revoke", device_id, row["label"] or "")
+    return True
+
+
+# ---------- Items ----------
+
+def _item_public(row) -> dict:
+    try:
+        tags = json.loads(row["tags"] or "[]")
+    except (TypeError, json.JSONDecodeError):
+        tags = []
+    return {
+        "id": row["id"],
+        "parentId": row["parent_id"],
+        "name": row["name"],
+        "mimeType": row["mime_type"],
+        "type": row["type"],
+        "sizeBytes": row["size_bytes"],
+        "timestamp": row["timestamp"],
+        "hash": row["hash"],
+        "verified": bool(row["verified"]),
+        "revision": row["revision"],
+        "trashedAt": row["trashed_at"],
+        "tags": tags,
+    }
+
+
+def _get_row(conn, item_id: str, *, include_trashed: bool = False):
+    row = conn.execute("SELECT * FROM chronicle_items WHERE id = ?", (item_id,)).fetchone()
+    if row is None or (not include_trashed and row["trashed_at"] is not None):
+        raise ChronicleError("not_found", "That item does not exist.", 404)
+    return row
+
+
+def _require_parent(conn, parent_id: str | None) -> str | None:
+    if parent_id in (None, ""):
+        return None
+    parent = _get_row(conn, parent_id)
+    if parent["type"] != "folder":
+        raise ChronicleError("invalid_parent", "The parent must be a folder.")
+    return parent_id
+
+
+def _clean_name(name: str) -> str:
+    clean = (name or "").strip()
+    if not clean or not NAME_RE.match(clean):
+        raise ChronicleError("invalid_name", "That name is not valid.")
+    return clean
+
+
+def _parse_offset(cursor: str | None) -> int:
+    if not cursor:
+        return 0
+    try:
+        return max(0, int(cursor))
+    except ValueError:
+        raise ChronicleError("invalid_cursor", "That page cursor is not valid.") from None
+
+
+def list_items(
+    settings: Settings,
+    *,
+    parent_id: str | None = None,
+    cursor: str | None = None,
+    query: str | None = None,
+    filter: str = "",
+    limit: int = 100,
+) -> dict:
+    """List items. A photo/video request or a search covers the archive; a
+    plain listing with a parentId covers that folder only."""
+    limit = max(1, min(200, int(limit or 100)))
+    filter = (filter or "").strip().lower()
+    if filter not in FILTERS:
+        raise ChronicleError("invalid_filter", "Use image, video, folder or file as the filter.")
+    needle = (query or "").strip().lower()[:MAX_QUERY]
+    parent = parent_id if parent_id not in (None, "") else None
+    clauses = ["trashed_at IS NULL"]
+    params: list[object] = []
+    if needle:
+        clauses.append("LOWER(name) LIKE ?")
+        params.append(f"%{needle}%")
+        if parent is not None:
+            clauses.append("parent_id = ?")
+            params.append(parent)
+    elif filter in {"image", "video"} and parent is None:
+        clauses.append("mime_type LIKE ?")
+        params.append("image/%" if filter == "image" else "video/%")
+        clauses.append("type = 'file'")
+    else:
+        if parent is None:
+            clauses.append("parent_id IS NULL")
+        else:
+            clauses.append("parent_id = ?")
+            params.append(parent)
+        if filter == "folder":
+            clauses.append("type = 'folder'")
+        elif filter == "file":
+            clauses.append("type = 'file'")
+    offset = _parse_offset(cursor)
+    sql = (
+        "SELECT * FROM chronicle_items WHERE " + " AND ".join(clauses)
+        + " ORDER BY timestamp DESC, name COLLATE NOCASE ASC LIMIT ? OFFSET ?"
+    )
+    params.extend([limit + 1, offset])
+    with db.session(settings) as conn:
+        rows = conn.execute(sql, params).fetchall()
+    page = rows[:limit]
+    next_cursor = str(offset + limit) if len(rows) > limit else None
+    return {"items": [_item_public(row) for row in page], "nextCursor": next_cursor}
+
+
+def create_folder(settings: Settings, payload: dict, actor: str = "local") -> dict:
+    name = _clean_name(str(payload.get("name") or ""))
+    now = _now_ms()
+    stamp = db.utcnow()
+    item_id = "fld-" + uuid.uuid4().hex[:16]
+    with db.session(settings) as conn:
+        parent_id = _require_parent(conn, payload.get("parentId"))
+        conn.execute(
+            "INSERT INTO chronicle_items(id, parent_id, name, mime_type, type, size_bytes, timestamp, "
+            "hash, verified, revision, trashed_at, tags, actor, created_at, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (item_id, parent_id, name, "inode/directory", "folder", 0, now, None, 1, 1, None,
+             "[]", actor, stamp, stamp),
+        )
+        row = _get_row(conn, item_id)
+    _audit(settings, actor, "chronicle.folder.create", item_id, name)
+    return _item_public(row)
+
+
+def patch_item(settings: Settings, item_id: str, payload: dict, actor: str = "local") -> dict:
+    fields = [key for key in ("name", "parentId", "tags") if key in payload and (key == "parentId" or payload.get(key) is not None)]
+    if not fields:
+        raise ChronicleError("empty_update", "Nothing to change.")
+    with db.session(settings) as conn:
+        row = _get_row(conn, item_id)
+        expected_revision = payload.get("revision")
+        if expected_revision is not None and int(expected_revision) != int(row["revision"]):
+            raise ChronicleError(
+                "stale_revision",
+                "This item changed on Aurora. Refresh the list before saving.",
+                409,
+            )
+        name = row["name"]
+        parent_id = row["parent_id"]
+        tags = row["tags"]
+        if "name" in fields:
+            name = _clean_name(str(payload.get("name") or ""))
+        if "parentId" in fields:
+            parent_id = _require_parent(conn, payload.get("parentId"))
+        if "tags" in fields:
+            raw_tags = payload.get("tags") or []
+            if not isinstance(raw_tags, list) or len(raw_tags) > MAX_TAGS:
+                raise ChronicleError("invalid_tags", f"Use at most {MAX_TAGS} tags.")
+            cleaned: list[str] = []
+            for tag in raw_tags:
+                text = str(tag).strip()
+                if not text:
+                    continue
+                if len(text) > MAX_TAG_LENGTH:
+                    raise ChronicleError("invalid_tags", "A tag is too long.")
+                if text not in cleaned:
+                    cleaned.append(text)
+            tags = json.dumps(cleaned)
+        conn.execute(
+            "UPDATE chronicle_items SET name = ?, parent_id = ?, tags = ?, revision = revision + 1, "
+            "updated_at = ? WHERE id = ?",
+            (name, parent_id, tags, db.utcnow(), item_id),
+        )
+        row = _get_row(conn, item_id)
+    _audit(settings, actor, "chronicle.item.patch", item_id, ",".join(fields))
+    return _item_public(row)
+
+
+def trash_item(settings: Settings, item_id: str, actor: str = "local") -> dict:
+    with db.session(settings) as conn:
+        _get_row(conn, item_id)
+        now = _now_ms()
+        conn.execute(
+            "UPDATE chronicle_items SET trashed_at = ?, revision = revision + 1, updated_at = ? WHERE id = ?",
+            (now, db.utcnow(), item_id),
+        )
+        row = _get_row(conn, item_id, include_trashed=True)
+    _audit(settings, actor, "chronicle.trash", item_id, row["name"])
+    return {"ok": True, "item": _item_public(row)}
+
+
+def restore_item(settings: Settings, item_id: str, actor: str = "local") -> dict:
+    with db.session(settings) as conn:
+        row = conn.execute("SELECT * FROM chronicle_items WHERE id = ?", (item_id,)).fetchone()
+        if row is None:
+            raise ChronicleError("not_found", "That item does not exist.", 404)
+        conn.execute(
+            "UPDATE chronicle_items SET trashed_at = NULL, revision = revision + 1, updated_at = ? WHERE id = ?",
+            (db.utcnow(), item_id),
+        )
+        row = _get_row(conn, item_id)
+    _audit(settings, actor, "chronicle.restore", item_id, row["name"])
+    return {"ok": True, "item": _item_public(row)}
+
+
+def empty_trash(settings: Settings, actor: str = "local") -> dict:
+    removed = 0
+    freed = 0
+    with db.session(settings) as conn:
+        rows = conn.execute("SELECT id, type FROM chronicle_items WHERE trashed_at IS NOT NULL").fetchall()
+        for row in rows:
+            if row["type"] == "file":
+                path = _files_dir(settings) / row["id"]
+                try:
+                    if path.is_file():
+                        freed += path.stat().st_size
+                        path.unlink()
+                except OSError:
+                    pass
+            try:
+                (_thumbs_dir(settings) / f"{row['id']}.jpg").unlink(missing_ok=True)
+            except OSError:
+                pass
+            conn.execute("DELETE FROM chronicle_album_items WHERE item_id = ?", (row["id"],))
+            conn.execute("DELETE FROM chronicle_items WHERE id = ?", (row["id"],))
+            removed += 1
+    _audit(settings, actor, "chronicle.trash.empty", "", f"{removed} items, {freed} bytes")
+    return {"ok": True, "removed": removed, "freed": freed}
+
+
+def item_file(settings: Settings, item_id: str) -> tuple[Path, dict]:
+    with db.session(settings) as conn:
+        row = _get_row(conn, item_id)
+    if row["type"] != "file":
+        raise ChronicleError("not_a_file", "Folders have no content to download.")
+    path = _files_dir(settings) / row["id"]
+    if not path.is_file():
+        raise ChronicleError("not_found", "The stored file is missing on Aurora.", 404)
+    return path, _item_public(row)
+
+
+def thumbnail(settings: Settings, item_id: str) -> Path:
+    with db.session(settings) as conn:
+        row = _get_row(conn, item_id)
+    if row["type"] != "file" or not str(row["mime_type"]).startswith("image/"):
+        raise ChronicleError("thumbnail_unavailable", "Aurora has no thumbnail for this item.", 404)
+    ensure_dirs(settings)
+    cached = _thumbs_dir(settings) / f"{row['id']}.jpg"
+    if cached.is_file() and cached.stat().st_size > 0:
+        return cached
+    source = _files_dir(settings) / row["id"]
+    if not source.is_file():
+        raise ChronicleError("thumbnail_unavailable", "The stored file is missing on Aurora.", 404)
+    tmp = cached.with_suffix(".tmp")
+    try:
+        from PIL import Image, ImageOps
+
+        with Image.open(source) as image:
+            image = ImageOps.exif_transpose(image)
+            image.thumbnail(THUMB_SIZE)
+            if image.mode not in ("RGB", "L"):
+                image = image.convert("RGB")
+            image.save(tmp, format="JPEG", quality=82)
+        os.replace(tmp, cached)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise ChronicleError("thumbnail_unavailable", "Aurora could not read this image.", 404) from None
+    return cached
+
+
+# ---------- Uploads ----------
+
+def _session_public(row) -> dict:
+    return {
+        "uploadId": row["id"],
+        "acknowledgedOffset": row["acknowledged_offset"],
+        "state": row["state"],
+        "expectedBytes": row["size_bytes"],
+        "expiresAt": row["expires_at"],
+        "itemId": row["item_id"],
+    }
+
+
+def _upload_row(conn, upload_id: str):
+    row = conn.execute("SELECT * FROM chronicle_uploads WHERE id = ?", (upload_id,)).fetchone()
+    if row is None:
+        raise ChronicleError("not_found", "That upload session does not exist.", 404)
+    return row
+
+
+def _part_path(settings: Settings, upload_id: str) -> Path:
+    return _uploads_dir(settings) / f"{upload_id}.part"
+
+
+def _purge_expired(settings: Settings) -> None:
+    now = _now_ms()
+    with db.session(settings) as conn:
+        rows = conn.execute(
+            "SELECT id FROM chronicle_uploads WHERE state = 'open' AND expires_at < ?", (now,)
+        ).fetchall()
+        for row in rows:
+            conn.execute("DELETE FROM chronicle_uploads WHERE id = ?", (row["id"],))
+            try:
+                _part_path(settings, row["id"]).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def start_upload(settings: Settings, payload: dict, actor: str = "local") -> dict:
+    ensure_dirs(settings)
+    _purge_expired(settings)
+    name = _clean_name(str(payload.get("name") or ""))
+    try:
+        size_bytes = int(payload.get("sizeBytes"))
+    except (TypeError, ValueError):
+        raise ChronicleError("invalid_size", "sizeBytes must be a whole number.") from None
+    if size_bytes < 0:
+        raise ChronicleError("invalid_size", "sizeBytes cannot be negative.")
+    if size_bytes > settings.max_upload_bytes:
+        raise ChronicleError("too_large", "The file is larger than Aurora accepts.", 413)
+    mime_type = str(payload.get("mimeType") or "application/octet-stream").strip()[:120] or "application/octet-stream"
+    sha256 = str(payload.get("sha256") or "").strip().lower()
+    if not SHA256_RE.match(sha256):
+        raise ChronicleError("invalid_checksum", "sha256 must be 64 hexadecimal characters.")
+    idem = str(payload.get("idempotencyKey") or "").strip()[:120]
+    if not idem:
+        raise ChronicleError("idempotency_required", "idempotencyKey is required.")
+    with db.session(settings) as conn:
+        existing = conn.execute(
+            "SELECT * FROM chronicle_uploads WHERE idempotency_key = ?", (idem,)
+        ).fetchone()
+        if existing is not None:
+            return _session_public(existing)
+        parent_id = _require_parent(conn, payload.get("parentId"))
+        upload_id = "up-" + uuid.uuid4().hex[:16]
+        now = db.utcnow()
+        expires = _now_ms() + UPLOAD_TTL_SECONDS * 1000
+        conn.execute(
+            "INSERT INTO chronicle_uploads(id, name, parent_id, size_bytes, mime_type, sha256, "
+            "idempotency_key, acknowledged_offset, state, item_id, actor, created_at, updated_at, expires_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (upload_id, name, parent_id, size_bytes, mime_type, sha256, idem, 0, "open", None,
+             actor, now, now, expires),
+        )
+        _part_path(settings, upload_id).write_bytes(b"")
+        row = _upload_row(conn, upload_id)
+    _audit(settings, actor, "chronicle.upload.start", upload_id, f"{name} ({size_bytes} bytes)")
+    return _session_public(row)
+
+
+def upload_chunk(settings: Settings, upload_id: str, offset: int, data: bytes) -> dict:
+    ensure_dirs(settings)
+    with db.session(settings) as conn:
+        row = _upload_row(conn, upload_id)
+        if row["state"] == "committed":
+            raise ChronicleError("upload_closed", "This upload is already committed.", 409)
+        if row["state"] != "open":
+            raise ChronicleError("upload_closed", "This upload is no longer open.", 409)
+        if row["expires_at"] < _now_ms():
+            raise ChronicleError("upload_expired", "This upload expired. Start it again.", 409)
+        if offset != row["acknowledged_offset"]:
+            raise ChronicleError(
+                "offset_mismatch",
+                f"Aurora expects the next chunk at offset {row['acknowledged_offset']}.",
+                409,
+            )
+        if not data:
+            raise ChronicleError("empty_chunk", "A chunk cannot be empty.")
+        if len(data) > CHUNK_LIMIT_BYTES:
+            raise ChronicleError("chunk_too_large", "Each chunk must be 4 MiB or smaller.", 413)
+        if offset + len(data) > row["size_bytes"]:
+            raise ChronicleError("too_large", "Chunks exceed the declared file size.", 413)
+        part = _part_path(settings, upload_id)
+        try:
+            with part.open("ab") as handle:
+                handle.write(data)
+        except OSError as exc:
+            raise ChronicleError("write_failed", f"Aurora could not store the chunk: {exc}.", 500) from None
+        new_offset = offset + len(data)
+        conn.execute(
+            "UPDATE chronicle_uploads SET acknowledged_offset = ?, updated_at = ? WHERE id = ?",
+            (new_offset, db.utcnow(), upload_id),
+        )
+        row = _upload_row(conn, upload_id)
+    return _session_public(row)
+
+
+def upload_status(settings: Settings, upload_id: str) -> dict:
+    with db.session(settings) as conn:
+        return _session_public(_upload_row(conn, upload_id))
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def commit_upload(settings: Settings, upload_id: str, actor: str = "local") -> dict:
+    ensure_dirs(settings)
+    with db.session(settings) as conn:
+        row = _upload_row(conn, upload_id)
+        if row["state"] == "committed" and row["item_id"]:
+            item = _get_row(conn, row["item_id"], include_trashed=True)
+            return {
+                "itemId": item["id"],
+                "verified": bool(item["verified"]),
+                "sizeBytes": item["size_bytes"],
+                "sha256": item["hash"],
+            }
+        if row["state"] != "open":
+            raise ChronicleError("upload_closed", "This upload is no longer open.", 409)
+        part = _part_path(settings, upload_id)
+        if not part.is_file() or part.stat().st_size != row["size_bytes"]:
+            actual = part.stat().st_size if part.is_file() else 0
+            raise ChronicleError(
+                "incomplete_upload",
+                f"Aurora has {actual} of {row['size_bytes']} bytes. Send the rest before commit.",
+                409,
+            )
+        digest = _sha256_file(part)
+        if digest != row["sha256"]:
+            conn.execute(
+                "UPDATE chronicle_uploads SET state = 'failed', updated_at = ? WHERE id = ?",
+                (db.utcnow(), upload_id),
+            )
+            try:
+                part.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise ChronicleError(
+                "checksum_mismatch",
+                "The received bytes do not match the checksum. Aurora did not accept this file.",
+                409,
+            )
+        item_id = "itm-" + uuid.uuid4().hex[:16]
+        target = _files_dir(settings) / item_id
+        try:
+            os.replace(part, target)
+        except OSError as exc:
+            raise ChronicleError("write_failed", f"Aurora could not store the file: {exc}.", 500) from None
+        stamp = db.utcnow()
+        now = _now_ms()
+        conn.execute(
+            "INSERT INTO chronicle_items(id, parent_id, name, mime_type, type, size_bytes, timestamp, "
+            "hash, verified, revision, trashed_at, tags, actor, created_at, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (item_id, row["parent_id"], row["name"], row["mime_type"], "file", row["size_bytes"],
+             now, digest, 1, 1, None, "[]", actor, stamp, stamp),
+        )
+        conn.execute(
+            "UPDATE chronicle_uploads SET state = 'committed', item_id = ?, updated_at = ? WHERE id = ?",
+            (item_id, stamp, upload_id),
+        )
+    _audit(settings, actor, "chronicle.upload.commit", item_id, f"{row['name']} sha256={digest[:16]}")
+    return {"itemId": item_id, "verified": True, "sizeBytes": row["size_bytes"], "sha256": digest}
+
+
+# ---------- Albums ----------
+
+def _album_public(conn, row) -> dict:
+    items = conn.execute(
+        "SELECT item_id FROM chronicle_album_items WHERE album_id = ? ORDER BY sort_order ASC, added_at ASC",
+        (row["id"],),
+    ).fetchall()
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "position": row["position"],
+        "itemIds": [item["item_id"] for item in items],
+    }
+
+
+def list_albums(settings: Settings) -> dict:
+    with db.session(settings) as conn:
+        rows = conn.execute("SELECT * FROM chronicle_albums ORDER BY position ASC, created_at ASC").fetchall()
+        return {"albums": [_album_public(conn, row) for row in rows]}
+
+
+def create_album(settings: Settings, payload: dict, actor: str = "local") -> dict:
+    name = _clean_name(str(payload.get("name") or ""))
+    album_id = "alb-" + uuid.uuid4().hex[:12]
+    with db.session(settings) as conn:
+        row = conn.execute("SELECT COALESCE(MAX(position), -1) + 1 AS next FROM chronicle_albums").fetchone()
+        position = int(row["next"])
+        conn.execute(
+            "INSERT INTO chronicle_albums(id, name, position, created_at) VALUES (?,?,?,?)",
+            (album_id, name, position, db.utcnow()),
+        )
+        album = _album_public(conn, conn.execute("SELECT * FROM chronicle_albums WHERE id = ?", (album_id,)).fetchone())
+    _audit(settings, actor, "chronicle.album.create", album_id, name)
+    return album
+
+
+def add_album_item(settings: Settings, album_id: str, payload: dict, actor: str = "local") -> dict:
+    item_id = str(payload.get("itemId") or "").strip()
+    if not item_id:
+        raise ChronicleError("item_required", "itemId is required.")
+    try:
+        order = int(payload.get("order") or 0)
+    except (TypeError, ValueError):
+        raise ChronicleError("invalid_order", "order must be a whole number.") from None
+    with db.session(settings) as conn:
+        album = conn.execute("SELECT * FROM chronicle_albums WHERE id = ?", (album_id,)).fetchone()
+        if album is None:
+            raise ChronicleError("not_found", "That album does not exist.", 404)
+        _get_row(conn, item_id)
+        conn.execute(
+            "INSERT INTO chronicle_album_items(album_id, item_id, sort_order, added_at) VALUES (?,?,?,?) "
+            "ON CONFLICT(album_id, item_id) DO UPDATE SET sort_order = excluded.sort_order",
+            (album_id, item_id, order, db.utcnow()),
+        )
+        result = _album_public(conn, album)
+    _audit(settings, actor, "chronicle.album.add", album_id, item_id)
+    return result

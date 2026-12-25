@@ -1,0 +1,396 @@
+"""Chronicle v1 API tests: pairing, chunked upload, verification, listing,
+albums, folders, tags and trash. No real device or network is used."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import time
+
+from PIL import Image
+
+from aurora_api import db as db_mod
+from aurora_api.config import load_settings
+
+BASE = "/api/chronicle/v1"
+
+
+def _png_bytes() -> bytes:
+    buffer = io.BytesIO()
+    Image.new("RGB", (64, 48), (20, 120, 110)).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def _start_upload(client, name: str, data: bytes, *, parent_id: str | None = None,
+                  mime: str = "application/octet-stream", idem: str = "idem-1",
+                  sha: str | None = None) -> dict:
+    response = client.post(
+        f"{BASE}/uploads",
+        json={
+            "name": name,
+            "parentId": parent_id,
+            "sizeBytes": len(data),
+            "mimeType": mime,
+            "sha256": sha or hashlib.sha256(data).hexdigest(),
+            "idempotencyKey": idem,
+        },
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _upload_all(client, data: bytes, *, chunk: int = 7, **kwargs) -> str:
+    session = _start_upload(client, kwargs.pop("name", "photo.png"), data, **kwargs)
+    upload_id = session["uploadId"]
+    offset = 0
+    while offset < len(data):
+        part = data[offset:offset + chunk]
+        response = client.put(
+            f"{BASE}/uploads/{upload_id}/chunk",
+            params={"offset": offset},
+            content=part,
+            headers={"Content-Type": "application/octet-stream",
+                     "Content-Range": f"bytes {offset}-{offset + len(part) - 1}/*"},
+        )
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["acknowledgedOffset"] == offset + len(part)
+        offset += len(part)
+    return upload_id
+
+
+def test_health_and_capabilities(client):
+    health = client.get(f"{BASE}/health")
+    assert health.status_code == 200
+    body = health.json()
+    assert body["status"] == "ok"
+    assert body["service"] == "chronicle"
+    assert body["apiVersion"] == "v1"
+    assert body["serverId"].startswith("aurora-")
+
+    caps = client.get(f"{BASE}/capabilities")
+    assert caps.status_code == 200
+    data = caps.json()
+    assert data["serverId"] == body["serverId"]
+    assert data["chunkLimitBytes"] == 4 * 1024 * 1024
+    assert data["quotaBytes"] > 0 and data["freeBytes"] > 0
+    assert "upload" in data["features"]
+
+
+def test_pair_issues_a_device_token(client):
+    response = client.post(
+        f"{BASE}/devices/pair",
+        json={"inviteCode": "aurora", "deviceLabel": "Ithiel's phone",
+              "platform": "android", "appVersion": "1.0.0"},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["deviceId"].startswith("dev-")
+    assert len(body["deviceToken"]) >= 20
+    assert body["serverId"].startswith("aurora-")
+    assert body["serverName"] == "AuroraOS"
+
+    blank = client.post(f"{BASE}/devices/pair", json={"inviteCode": "", "deviceLabel": "x"})
+    assert blank.status_code == 400
+    assert blank.json()["error"]["code"] == "invite_required"
+
+
+def test_pair_code_can_be_required(client, monkeypatch):
+    monkeypatch.setenv("AURORA_CHRONICLE_PAIR_CODE", "secret-code")
+    wrong = client.post(f"{BASE}/devices/pair", json={"inviteCode": "nope", "deviceLabel": "x"})
+    assert wrong.status_code == 401
+    assert wrong.json()["error"]["code"] == "invalid_invite"
+    right = client.post(f"{BASE}/devices/pair", json={"inviteCode": "secret-code", "deviceLabel": "x"})
+    assert right.status_code == 200
+
+
+def test_chunked_upload_is_verified_and_listed(client):
+    data = b"hello chronicle " * 10
+    upload_id = _upload_all(client, data, idem="idem-verify")
+    status = client.get(f"{BASE}/uploads/{upload_id}")
+    assert status.json()["acknowledgedOffset"] == len(data)
+
+    commit = client.post(f"{BASE}/uploads/{upload_id}/commit")
+    assert commit.status_code == 200, commit.text
+    result = commit.json()
+    assert result["verified"] is True
+    assert result["itemId"].startswith("itm-")
+    assert result["sha256"] == hashlib.sha256(data).hexdigest()
+    assert result["sizeBytes"] == len(data)
+
+    # Commit is idempotent and reports the same verified item.
+    again = client.post(f"{BASE}/uploads/{upload_id}/commit").json()
+    assert again["itemId"] == result["itemId"] and again["verified"] is True
+
+    page = client.get(f"{BASE}/items").json()
+    assert page["nextCursor"] is None
+    assert len(page["items"]) == 1
+    item = page["items"][0]
+    assert item["id"] == result["itemId"]
+    assert item["name"] == "photo.png"
+    assert item["type"] == "file"
+    assert item["verified"] is True
+    assert item["hash"] == result["sha256"]
+    assert item["parentId"] is None
+    assert item["revision"] == 1
+    assert item["tags"] == []
+
+    content = client.get(f"{BASE}/items/{item['id']}/content")
+    assert content.status_code == 200
+    assert content.content == data
+
+
+def test_checksum_mismatch_is_not_accepted(client):
+    data = b"real bytes"
+    upload_id = _upload_all(client, data, idem="idem-bad", sha="0" * 64)
+    response = client.post(f"{BASE}/uploads/{upload_id}/commit")
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "checksum_mismatch"
+    assert client.get(f"{BASE}/items").json()["items"] == []
+    # A failed upload cannot be committed later.
+    retry = client.post(f"{BASE}/uploads/{upload_id}/commit")
+    assert retry.status_code == 409
+
+
+def test_idempotent_start_returns_same_session(client):
+    data = b"same file"
+    first = _start_upload(client, "a.txt", data, idem="same-key")
+    second = _start_upload(client, "a.txt", data, idem="same-key")
+    assert first["uploadId"] == second["uploadId"]
+
+
+def test_chunk_offset_incomplete_and_size_errors(client):
+    data = b"0123456789"
+    session = _start_upload(client, "a.bin", data, idem="idem-errors")
+    upload_id = session["uploadId"]
+
+    bad_offset = client.put(f"{BASE}/uploads/{upload_id}/chunk", params={"offset": 5}, content=b"x")
+    assert bad_offset.status_code == 409
+    assert bad_offset.json()["error"]["code"] == "offset_mismatch"
+
+    incomplete = client.post(f"{BASE}/uploads/{upload_id}/commit")
+    assert incomplete.status_code == 409
+    assert incomplete.json()["error"]["code"] == "incomplete_upload"
+
+    too_much = client.put(f"{BASE}/uploads/{upload_id}/chunk", params={"offset": 0}, content=b"x" * 11)
+    assert too_much.status_code == 413
+
+    ok = client.put(f"{BASE}/uploads/{upload_id}/chunk", params={"offset": 0}, content=data)
+    assert ok.status_code == 200
+    assert client.post(f"{BASE}/uploads/{upload_id}/commit").status_code == 200
+
+    # A closed session refuses more bytes.
+    closed = client.put(f"{BASE}/uploads/{upload_id}/chunk", params={"offset": 10}, content=b"x")
+    assert closed.status_code == 409
+
+
+def test_thumbnail_is_generated_for_images_only(client):
+    image = _png_bytes()
+    upload_id = _upload_all(client, image, name="shot.png", mime="image/png", idem="idem-png")
+    item_id = client.post(f"{BASE}/uploads/{upload_id}/commit").json()["itemId"]
+
+    thumb = client.get(f"{BASE}/items/{item_id}/thumbnail")
+    assert thumb.status_code == 200
+    assert thumb.headers["content-type"] == "image/jpeg"
+    assert thumb.content[:2] == b"\xff\xd8"
+
+    text_upload = _upload_all(client, b"plain text", name="note.txt", mime="text/plain", idem="idem-txt")
+    text_id = client.post(f"{BASE}/uploads/{text_upload}/commit").json()["itemId"]
+    missing = client.get(f"{BASE}/items/{text_id}/thumbnail")
+    assert missing.status_code == 404
+    assert missing.json()["error"]["code"] == "thumbnail_unavailable"
+
+
+def test_photo_filter_and_search(client):
+    png = _png_bytes()
+    up = _upload_all(client, png, name="beach.png", mime="image/png", idem="idem-beach")
+    client.post(f"{BASE}/uploads/{up}/commit")
+    up2 = _upload_all(client, b"note text", name="receipt.txt", mime="text/plain", idem="idem-receipt")
+    client.post(f"{BASE}/uploads/{up2}/commit")
+
+    images = client.get(f"{BASE}/items", params={"filter": "image"}).json()["items"]
+    assert [item["name"] for item in images] == ["beach.png"]
+    videos = client.get(f"{BASE}/items", params={"filter": "video"}).json()["items"]
+    assert videos == []
+    search = client.get(f"{BASE}/items", params={"query": "rece"}).json()["items"]
+    assert [item["name"] for item in search] == ["receipt.txt"]
+
+
+def test_pagination_uses_cursor(client):
+    for index in range(3):
+        up = _upload_all(client, f"file {index}".encode(), name=f"f{index}.txt", idem=f"idem-p{index}")
+        client.post(f"{BASE}/uploads/{up}/commit")
+    first = client.get(f"{BASE}/items", params={"limit": 2}).json()
+    assert len(first["items"]) == 2 and first["nextCursor"] is not None
+    second = client.get(f"{BASE}/items", params={"limit": 2, "cursor": first["nextCursor"]}).json()
+    assert len(second["items"]) == 1 and second["nextCursor"] is None
+
+
+def test_folders_rename_move_tags_and_revision(client):
+    folder = client.post(f"{BASE}/folders", json={"name": "Trips", "parentId": None})
+    assert folder.status_code == 200
+    folder_item = folder.json()
+    assert folder_item["type"] == "folder" and folder_item["parentId"] is None
+
+    data = b"trip photo"
+    up = _upload_all(client, data, name="a.jpg", mime="image/jpeg", parent_id=folder_item["id"], idem="idem-folder")
+    item_id = client.post(f"{BASE}/uploads/{up}/commit").json()["itemId"]
+
+    root_page = client.get(f"{BASE}/items").json()["items"]
+    assert [item["name"] for item in root_page if item["type"] != "folder"] == []
+    folder_page = client.get(f"{BASE}/items", params={"parentId": folder_item["id"]}).json()["items"]
+    assert [item["name"] for item in folder_page] == ["a.jpg"]
+
+    patched = client.patch(
+        f"{BASE}/items/{item_id}",
+        json={"name": "renamed.jpg", "tags": ["summer", "summer", " beach "], "revision": 1},
+    )
+    assert patched.status_code == 200, patched.text
+    body = patched.json()
+    assert body["name"] == "renamed.jpg"
+    assert body["tags"] == ["summer", "beach"]
+    assert body["revision"] == 2
+
+    stale = client.patch(f"{BASE}/items/{item_id}", json={"name": "x.jpg", "revision": 1})
+    assert stale.status_code == 409
+    assert stale.json()["error"]["code"] == "stale_revision"
+
+    moved = client.patch(f"{BASE}/items/{item_id}", json={"parentId": None, "revision": 2})
+    assert moved.status_code == 200
+    assert moved.json()["parentId"] is None
+
+
+def test_albums_link_items_without_copying_or_deleting(client):
+    up = _upload_all(client, b"album bytes", name="one.txt", idem="idem-album")
+    item_id = client.post(f"{BASE}/uploads/{up}/commit").json()["itemId"]
+
+    created = client.post(f"{BASE}/albums", json={"name": "Summer"})
+    assert created.status_code == 200
+    album = created.json()
+    assert album["name"] == "Summer" and album["position"] == 0 and album["itemIds"] == []
+
+    added = client.post(f"{BASE}/albums/{album['id']}/items", json={"itemId": item_id, "order": 0})
+    assert added.status_code == 200
+    assert added.json()["itemIds"] == [item_id]
+
+    listing = client.get(f"{BASE}/albums").json()["albums"]
+    assert listing[0]["id"] == album["id"] and listing[0]["itemIds"] == [item_id]
+    # The original item still exists with the same bytes.
+    assert client.get(f"{BASE}/items").json()["items"][0]["id"] == item_id
+
+
+def test_trash_restore_and_empty(client):
+    up = _upload_all(client, b"to trash", name="trash.txt", idem="idem-trash")
+    item_id = client.post(f"{BASE}/uploads/{up}/commit").json()["itemId"]
+
+    trashed = client.post(f"{BASE}/trash", json={"itemId": item_id})
+    assert trashed.status_code == 200
+    assert client.get(f"{BASE}/items").json()["items"] == []
+    assert client.get(f"{BASE}/items/{item_id}/content").status_code == 404
+
+    restored = client.post(f"{BASE}/restore", json={"itemId": item_id})
+    assert restored.status_code == 200
+    assert [item["id"] for item in client.get(f"{BASE}/items").json()["items"]] == [item_id]
+
+    client.post(f"{BASE}/trash", json={"itemId": item_id})
+    emptied = client.post(f"{BASE}/trash/empty")
+    assert emptied.status_code == 200
+    assert emptied.json()["removed"] == 1
+    assert client.post(f"{BASE}/restore", json={"itemId": item_id}).status_code == 404
+
+
+def test_pair_request_can_be_accepted_without_typing_a_code(client, monkeypatch):
+    monkeypatch.delenv("AURORA_CHRONICLE_PAIR_CODE", raising=False)
+    first = client.get(f"{BASE}/pair-request")
+    assert first.status_code == 200
+    request = first.json()
+    assert request["pending"] is True
+    assert request["requestId"].startswith("prq-")
+    assert request["pairToken"]
+    assert request["serverName"] == "AuroraOS"
+    assert request["codeRequired"] is False
+
+    # Polling again returns the same open request, not a new one.
+    again = client.get(f"{BASE}/pair-request").json()
+    assert again["requestId"] == request["requestId"]
+    assert again["pairToken"] == request["pairToken"]
+
+    paired = client.post(
+        f"{BASE}/devices/pair",
+        json={"deviceLabel": "Ithiel's phone", "platform": "android", "appVersion": "1.2.0",
+              "requestId": request["requestId"], "pairToken": request["pairToken"]},
+    )
+    assert paired.status_code == 200, paired.text
+    body = paired.json()
+    assert body["deviceId"].startswith("dev-")
+    assert body["requestId"] == request["requestId"]
+    device_token = body["deviceToken"]
+
+    # The request is one-time: reusing it is refused.
+    reused = client.post(
+        f"{BASE}/devices/pair",
+        json={"deviceLabel": "Other phone", "requestId": request["requestId"], "pairToken": request["pairToken"]},
+    )
+    assert reused.status_code == 409
+    assert reused.json()["error"]["code"] == "pair_request_expired"
+
+    # The phone counts as connected once it uses its new token.
+    assert client.get(f"{BASE}/capabilities", headers={"Authorization": f"Bearer {device_token}"}).status_code == 200
+    assert client.get(f"{BASE}/status").json()["connected"] is True
+    assert client.get(f"{BASE}/pair-request").json()["pending"] is False
+
+    # The dashboard can send a new request at any time.
+    fresh = client.post(f"{BASE}/pair-request")
+    assert fresh.status_code == 200
+    assert fresh.json()["pending"] is True
+    assert fresh.json()["requestId"] != request["requestId"]
+
+
+def test_pair_request_decline_and_expiry(client, monkeypatch):
+    monkeypatch.delenv("AURORA_CHRONICLE_PAIR_CODE", raising=False)
+    request = client.get(f"{BASE}/pair-request").json()
+    declined = client.post(f"{BASE}/pair-request/decline", json={"requestId": request["requestId"]})
+    assert declined.status_code == 200 and declined.json()["declined"] is True
+    after = client.get(f"{BASE}/pair-request").json()
+    assert after["pending"] is False
+    assert after["reason"] == "declined"
+
+    refused = client.post(
+        f"{BASE}/devices/pair",
+        json={"deviceLabel": "Phone", "requestId": request["requestId"], "pairToken": request["pairToken"]},
+    )
+    assert refused.status_code == 409
+    assert refused.json()["error"]["code"] == "pair_request_expired"
+
+    # Force a fresh request, then move its expiry into the past.
+    fresh = client.post(f"{BASE}/pair-request").json()
+    with db_mod.session(load_settings()) as conn:
+        conn.execute(
+            "UPDATE chronicle_pair_requests SET expires_at = ? WHERE id = ?",
+            (time.time() - 5, fresh["requestId"]),
+        )
+    expired = client.post(
+        f"{BASE}/devices/pair",
+        json={"deviceLabel": "Phone", "requestId": fresh["requestId"], "pairToken": fresh["pairToken"]},
+    )
+    assert expired.status_code == 409
+    assert expired.json()["error"]["code"] == "pair_request_expired"
+
+
+def test_pair_request_keeps_the_optional_pair_code(client, monkeypatch):
+    monkeypatch.setenv("AURORA_CHRONICLE_PAIR_CODE", "secret-code")
+    request = client.get(f"{BASE}/pair-request").json()
+    assert request["pending"] is True
+    assert request["codeRequired"] is True
+    missing = client.post(
+        f"{BASE}/devices/pair",
+        json={"deviceLabel": "Phone", "requestId": request["requestId"], "pairToken": request["pairToken"]},
+    )
+    assert missing.status_code == 401
+    assert missing.json()["error"]["code"] == "invalid_invite"
+    accepted = client.post(
+        f"{BASE}/devices/pair",
+        json={"deviceLabel": "Phone", "inviteCode": "secret-code",
+              "requestId": request["requestId"], "pairToken": request["pairToken"]},
+    )
+    assert accepted.status_code == 200, accepted.text

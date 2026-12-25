@@ -1,0 +1,50 @@
+[Unit]
+Description=Aurora privileged helper (allowlisted storage and service operations)
+Documentation=file:/opt/aurora/docs/security.md
+Before=aurora-api.service
+After=local-fs.target
+
+[Service]
+Type=simple
+User=root
+Group=aurora
+Environment="AURORA_DATA_DIR=/var/lib/aurora"
+# Must match AURORA_MOUNT_ROOT in aurora-api.service: the helper refuses a
+# target outside this root, and the API only manages mounts inside it.
+Environment="AURORA_MOUNT_ROOT=/mnt/aurora/drives"
+Environment="AURORA_HELPER_SOCKET=/run/aurora/helper.sock"
+Environment="AURORA_GROUP=aurora"
+# Media roots Aurora may release (never mount into) so a drive the desktop
+# auto-mounted can be taken over. Never a root directory itself.
+Environment="AURORA_UNMOUNT_ROOTS=/media:/run/media:/mnt"
+RuntimeDirectory=aurora
+RuntimeDirectoryMode=0750
+UMask=0077
+ExecStart=/usr/lib/aurora/aurora-helper serve
+Restart=on-failure
+RestartSec=5
+
+# The helper must be able to mount filesystems and manage allowlisted units.
+# It never accepts shell strings; every operation is validated in policy.py.
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_CHOWN CAP_FOWNER CAP_SETUID CAP_SETGID CAP_KILL CAP_NET_ADMIN
+# Deliberately absent: ProtectSystem=, ProtectHome=, PrivateTmp=,
+# ProtectKernelTunables= and ProtectControlGroups=. Every one of them gives the
+# unit its own mount namespace, which systemd attaches to the host as a slave:
+# mounts created inside it never propagate back out. A drive the helper mounted
+# would then be invisible to the API and to the Vault while the kernel kept it
+# mounted, so the mount would report success and fail verification, and the
+# next attempt would refuse the same drive with "Mount target contains data" —
+# the drive's own contents, seen through the helper's private mount.
+# The boundary here is the operation allowlist in policy.py: no shell, no
+# caller-supplied paths or options, and the restrictions below.
+ProtectKernelModules=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+# Package installation runs trusted Debian maintainer scripts, which may use
+# setuid helpers; NoNewPrivileges is therefore deliberately not enabled here.
+NoNewPrivileges=no
+
+[Install]
+WantedBy=multi-user.target

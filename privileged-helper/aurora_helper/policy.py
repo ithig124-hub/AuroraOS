@@ -1,0 +1,658 @@
+"""Validation and allowlisted operations for the Aurora privileged helper.
+
+This module is the only place in Aurora that may change kernel or package
+state. Everything it accepts is checked against a fixed allowlist; there is no
+command passthrough, no shell, and no caller-supplied option string.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+PROTOCOL = 1
+DEVICE_RE = re.compile(r"^/dev/[A-Za-z0-9._+:-]{1,120}$")
+STABLE_ID_RE = re.compile(r"^(fs|part|disk):[A-Za-z0-9_.:+-]{1,180}$")
+UNIT_RE = re.compile(r"^[a-z0-9@:_.-]{1,80}\.service$")
+FSTYPES = {"ext2", "ext3", "ext4", "xfs", "btrfs", "vfat", "exfat", "ntfs", "ntfs3", "f2fs"}
+SYSTEM_TARGETS = {"/", "/boot", "/boot/efi", "/usr", "/var", "/home", "/root", "/etc", "/dev", "/proc", "/sys"}
+
+# Mount points under these roots belong to the desktop (udisks and friends).
+# Aurora may release one so it can take the volume over, but it never mounts
+# into them: every mount Aurora creates lands under its own mount root.
+EXTERNAL_UNMOUNT_ROOTS = tuple(
+    Path(part.strip())
+    for part in (os.environ.get("AURORA_UNMOUNT_ROOTS") or "/media:/run/media:/mnt").split(":")
+    if part.strip()
+)
+
+SERVICE_ALLOWLIST = {
+    "ssh.service", "sshd.service", "smbd.service", "nmbd.service", "syncthing@aurora.service",
+    "jellyfin.service", "cockpit.service", "avahi-daemon.service", "fail2ban.service",
+    "smb.service", "nfs-server.service", "docker.service", "aurora-api.service",
+    "postgresql.service", "mariadb.service", "redis-server.service",
+    "transmission-daemon.service", "minidlna.service", "mpd.service", "cups.service",
+    "nginx.service", "mosquitto.service", "wsdd.service",
+    "prometheus-node-exporter.service", "vnstat.service", "clamav-daemon.service",
+}
+# Must stay in step with CATALOGUE in aurora_services/apps.py: the API only
+# offers catalogue ids, and the helper only accepts these package names.
+PACKAGE_ALLOWLIST = {
+    "samba", "openssh-server", "syncthing", "jellyfin", "cockpit", "avahi-daemon",
+    "rsync", "smartmontools", "fail2ban", "nfs-kernel-server", "cifs-utils", "exfatprogs",
+    "podman", "docker.io", "postgresql", "mariadb-server", "redis-server",
+    "transmission-daemon", "minidlna", "mpd", "cups", "nginx", "mosquitto", "wsdd",
+    "wireguard-tools", "prometheus-node-exporter", "vnstat", "rclone", "borgbackup",
+    "restic", "usbutils", "lm-sensors", "i2c-tools", "ntfs-3g", "hdparm", "clamav",
+    "p7zip-full", "ffmpeg", "git",
+}
+AUDIT_PATH = Path("/var/log/aurora/helper-audit.log")
+
+
+class HelperError(RuntimeError):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+    def as_dict(self) -> dict:
+        return {"code": self.code, "message": self.message}
+
+
+@dataclass
+class Context:
+    data_dir: Path
+    mount_root: Path
+    db_path: Path
+    dry_run: bool = False
+
+
+def audit(ctx: Context, action: str, outcome: str, detail: str, peer: str = "") -> None:
+    record = {
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "action": action,
+        "outcome": outcome,
+        "peer": peer,
+        "detail": detail[:500],
+    }
+    try:
+        AUDIT_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with AUDIT_PATH.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record) + "\n")
+    except OSError:
+        print(json.dumps(record), file=sys.stderr)
+
+
+def _resolve_inside(path: Path, root: Path) -> Path:
+    root_resolved = root.resolve()
+    candidate = Path(path)
+    if not candidate.is_absolute():
+        raise HelperError("invalid_target", "Mount target must be an absolute path.")
+    resolved = candidate.resolve(strict=False)
+    if resolved != root_resolved and not resolved.is_relative_to(root_resolved):
+        raise HelperError("invalid_target", "Mount target escapes the Aurora mount root.")
+    return resolved
+
+
+def _db_approved(ctx: Context, stable_id: str) -> bool:
+    if not ctx.db_path.exists():
+        return False
+    uri = f"file:{ctx.db_path}?mode=ro&immutable=0"
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=5)
+    except sqlite3.Error:
+        return False
+    try:
+        row = conn.execute(
+            "SELECT approved FROM volumes WHERE stable_id = ?", (stable_id,)
+        ).fetchone()
+        return bool(row and row[0] == 1)
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+
+
+_ESCAPE_RE = re.compile(r"\\([0-7]{3})")
+
+
+def _unescape(field: str) -> str:
+    """Undo the octal escaping mountinfo uses for space, tab, newline, backslash."""
+    return _ESCAPE_RE.sub(lambda match: chr(int(match.group(1), 8)), field)
+
+
+def _parse_mountinfo(text: str) -> list[tuple[str, str]]:
+    """``(mount point, source device)`` for every line of /proc/self/mountinfo.
+
+    A line reads ``id parent major:minor root mount-point options [optional
+    fields] - fstype source super-options``. The optional-fields section has no
+    fixed width, so the line is split around the `` - `` separator and the
+    device is taken from after the filesystem type. Reading a fixed offset from
+    the start returns the *root* field instead (usually "/"), which makes every
+    device look unmounted.
+    """
+    mounts: list[tuple[str, str]] = []
+    for line in text.splitlines():
+        head, separator, tail = line.partition(" - ")
+        if not separator:
+            continue
+        left = head.split()
+        right = tail.split()
+        if len(left) < 5 or len(right) < 2:
+            continue
+        mounts.append((_unescape(left[4]), _unescape(right[1])))
+    return mounts
+
+
+def _list_mounts() -> list[tuple[str, str]]:
+    try:
+        text = Path("/proc/self/mountinfo").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    return _parse_mountinfo(text)
+
+
+def _is_mounted(target: str) -> bool:
+    return any(mp == target for mp, _ in _list_mounts())
+
+
+def _device_mountpoint(device: str) -> str | None:
+    for mount_point, source in _list_mounts():
+        if not mount_point or mount_point == "/":
+            continue
+        if os.path.realpath(source) == os.path.realpath(device):
+            return mount_point
+    return None
+
+
+def _is_system_device(device: str) -> bool:
+    roots = {"/", "/boot", "/boot/efi", "/usr"}
+    for mp, source in _list_mounts():
+        if mp in roots and os.path.realpath(source) == os.path.realpath(device):
+            return True
+    return False
+
+
+def _device_present(device: str) -> bool:
+    return Path(device).exists()
+
+
+def _namespace_id(pid: str) -> str:
+    try:
+        return os.readlink(f"/proc/{pid}/ns/mnt")
+    except OSError:
+        return ""
+
+
+def mount_namespace_private() -> bool:
+    """Whether the helper has a mount namespace of its own.
+
+    A service with its own mount namespace (ProtectSystem=, ProtectHome=,
+    PrivateTmp=, PrivateMounts=, ProtectKernelTunables=, ProtectControlGroups=,
+    BindPaths= ...) is attached to the host as a *slave*. Mounts made inside it
+    never propagate back out, so `mount` exits 0 while the drive stays
+    unreachable to the API, to the Vault and to the desktop. Comparing this
+    process's namespace against PID 1 - the host's init, which owns the real
+    namespace - catches that before anything is mounted.
+
+    Returns False when it cannot be determined (no procfs, or PID 1 unreadable)
+    so the caller is never blocked by a guess.
+    """
+    own = _namespace_id("self")
+    host = _namespace_id("1")
+    return bool(own and host and own != host)
+
+
+_NAMESPACE_HELP = (
+    "Aurora's privileged helper is running in its own mount namespace, so a drive it "
+    "mounts is visible only to itself. Remove ProtectSystem=, ProtectHome=, PrivateTmp=, "
+    "PrivateMounts=, ProtectKernelTunables=, ProtectControlGroups=, BindPaths= and "
+    "ReadOnlyPaths= from aurora-helper.service (or reinstall the unit from "
+    "deploy/aurora-helper.service), then run 'systemctl daemon-reload' and "
+    "'systemctl restart aurora-helper'."
+)
+
+
+def _blkid(device: str) -> dict:
+    result = subprocess.run(
+        ["blkid", "-o", "export", device],
+        capture_output=True, text=True, shell=False, timeout=10, errors="replace",
+    )
+    data: dict[str, str] = {}
+    if result.returncode != 0:
+        return data
+    for line in result.stdout.splitlines():
+        if "=" in line:
+            key, _, value = line.partition("=")
+            data[key.strip()] = value.strip()
+    return data
+
+
+def _lsblk_field(target: str, column: str) -> str:
+    if not target:
+        return ""
+    try:
+        result = _run(["lsblk", "-dno", column, target], timeout=8)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    lines = [line.strip() for line in (result.stdout or "").splitlines() if line.strip()]
+    return lines[0] if lines else ""
+
+
+def _disk_serial(device: str) -> str:
+    """Serial of the disk behind a device, straight from lsblk.
+
+    A partition often reports no serial of its own, so its parent disk is asked
+    as well; the serial is what makes ``disk:<serial>`` a stable identity.
+    """
+    serial = _lsblk_field(device, "SERIAL")
+    if serial:
+        return serial
+    parent = _lsblk_field(device, "PKNAME")
+    return _lsblk_field(f"/dev/{parent}", "SERIAL") if parent else ""
+
+
+def _stable_id_from_probe(probe: dict, device: str) -> tuple[str, str]:
+    """The same identity scheme storage.py discovers: filesystem, partition, serial."""
+    if probe.get("UUID"):
+        return f"fs:{probe['UUID']}", probe.get("TYPE", "")
+    if probe.get("PARTUUID"):
+        return f"part:{probe['PARTUUID']}", probe.get("TYPE", "")
+    # blkid reports a filesystem TYPE, never "disk", so a whole-disk identity
+    # has to come from the device's serial rather than from what was probed.
+    serial = (probe.get("SERIAL") or "").strip() or _disk_serial(device)
+    if serial:
+        return f"disk:{serial}", probe.get("TYPE", "")
+    return "", probe.get("TYPE", "")
+
+
+def _available_filesystems() -> set[str]:
+    try:
+        text = Path("/proc/filesystems").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return set()
+    return {line.split()[-1] for line in text.splitlines() if line.strip()}
+
+
+# Filesystems that take ownership from mount options instead of from metadata.
+# For these, the uid/gid/umask options are applied to read-only mounts too: a
+# drive mounted read-only without them belongs to root, so the unprivileged API
+# cannot even open its files, which looks like "the drive is mounted and I
+# cannot see anything".
+OWNER_OVERRIDE_FILESYSTEMS = {"vfat", "exfat", "ntfs", "ntfs3", "ntfs-3g"}
+
+# A repair walks the tree; this cap keeps one request from running for minutes
+# on a full 1 TB drive. The reply says when it stopped, so the caller never
+# believes a partial repair was complete.
+GRANT_ENTRY_LIMIT = 50_000
+
+
+def _mount_fstype(fstype: str) -> str:
+    """Pick a driver the running kernel actually has for this filesystem.
+
+    NTFS is the one that matters in practice: the in-kernel 'ntfs' driver is
+    read-only and often compiled out, so a drive approved as ntfs would fail to
+    mount with a message about an unknown filesystem. ntfs3 or ntfs-3g are used
+    when present.
+    """
+    if fstype != "ntfs":
+        return fstype
+    available = _available_filesystems()
+    if "ntfs3" in available:
+        return "ntfs3"
+    if not available:  # unreadable /proc: let mount decide rather than guess
+        return fstype
+    if "ntfs" in available and not shutil.which("mount.ntfs-3g"):
+        return "ntfs"
+    if shutil.which("mount.ntfs-3g") or Path("/sbin/mount.ntfs-3g").exists():
+        return "ntfs-3g"
+    return fstype
+
+
+def _run(argv: list[str], timeout: int = 60) -> subprocess.CompletedProcess:
+    return subprocess.run(argv, capture_output=True, text=True, shell=False, timeout=timeout)
+
+
+def _owner_ids(ctx: Context) -> tuple[int, int]:
+    try:
+        stat = ctx.data_dir.stat()
+        return stat.st_uid, stat.st_gid
+    except OSError:
+        return 0, 0
+
+
+# ---------------------------------------------------------------------------
+# Operations
+# ---------------------------------------------------------------------------
+
+def op_storage_mount(ctx: Context, params: dict, peer: str = "") -> dict:
+    device = str(params.get("device") or "")
+    stable_id = str(params.get("stable_id") or "")
+    fstype = str(params.get("fstype") or "")
+    target_raw = str(params.get("target") or "")
+    read_only = bool(params.get("read_only"))
+
+    if not DEVICE_RE.match(device):
+        raise HelperError("invalid_device", "Device path is not an acceptable block device path.")
+    if not STABLE_ID_RE.match(stable_id):
+        raise HelperError("invalid_identity", "Stable identity is malformed.")
+    if fstype not in FSTYPES:
+        raise HelperError("unsupported_filesystem", "Filesystem is not supported by Aurora.")
+    if not target_raw:
+        raise HelperError("invalid_target", "Mount target is required.")
+    target = _resolve_inside(Path(target_raw), ctx.mount_root)
+    if str(target) in SYSTEM_TARGETS:
+        raise HelperError("protected_target", "Refusing to mount over a system path.")
+    if _is_system_device(device):
+        raise HelperError("protected_device", "Refusing to mount the running system device.")
+    # Checked before anything is mounted or inspected: inside a private namespace
+    # the mount would succeed, the device would look already-mounted from here,
+    # and the drive would be unreachable everywhere else.
+    if mount_namespace_private():
+        raise HelperError("private_mount_namespace", _NAMESPACE_HELP)
+    if not _db_approved(ctx, stable_id):
+        raise HelperError("not_approved", "The device is not approved in Aurora.")
+    mounted_at = _device_mountpoint(device)
+    if mounted_at:
+        raise HelperError("already_mounted", f"The device is already mounted at {mounted_at}.")
+
+    # Re-read identity from the kernel; the caller's view may be stale.
+    probe = _blkid(device)
+    probe_id, probe_fstype = _stable_id_from_probe(probe, device)
+    # lsblk and blkid can disagree on the letter case of a GPT PARTUUID, so the
+    # comparison is case-insensitive: it is still an exact identity match.
+    if probe_id.lower() != stable_id.lower():
+        raise HelperError(
+            "identity_changed",
+            f"Device identity no longer matches the approved record (kernel reports '{probe_id or 'none'}').",
+        )
+    if probe_fstype and probe_fstype.lower() not in {fstype.lower(), "ntfs"}:
+        raise HelperError("identity_changed", "Device filesystem changed since discovery.")
+    if not _device_present(device):
+        raise HelperError("device_missing", "The block device has disappeared.")
+
+    if not target.exists():
+        target.mkdir(parents=True, exist_ok=True)
+        os.chmod(target, 0o750)
+    if not target.is_dir():
+        raise HelperError("invalid_target", "Mount target is not a directory.")
+    try:
+        if any(target.iterdir()):
+            raise HelperError("target_not_empty", "Mount target contains data; refusing to mount over it.")
+    except OSError as exc:
+        raise HelperError("invalid_target", f"Cannot inspect mount target: {exc}") from exc
+
+    driver = _mount_fstype(fstype)
+    options = ["nosuid", "nodev", "ro" if read_only else "rw"]
+    # Ownership comes from the mount, for reads as much as writes. A read-only
+    # mount left root-owned is a mount nobody but root can read.
+    if driver in OWNER_OVERRIDE_FILESYSTEMS:
+        uid, gid = _owner_ids(ctx)
+        options.extend([f"uid={uid}", f"gid={gid}", "umask=0027"])
+    argv = ["mount", "-t", driver, "-o", ",".join(options), device, str(target)]
+    if ctx.dry_run:
+        audit(ctx, "storage.mount", "dry-run", " ".join(argv), peer)
+        return {"mounted": False, "dry_run": True, "argv": argv}
+    try:
+        result = _run(argv, timeout=60)
+    except subprocess.TimeoutExpired:
+        raise HelperError("mount_timeout", "The mount command timed out.") from None
+    if result.returncode != 0:
+        raise HelperError("mount_failed", (result.stderr or result.stdout or "mount failed").strip()[:300])
+    # `mount` exiting 0 proves the kernel accepted the call, not that anyone else
+    # can see the result. A mount that is not in this process's own mountinfo
+    # went into a namespace that is not the host's; undo it rather than leave a
+    # stranded mount that makes the next attempt report "target contains data".
+    if not _is_mounted(str(target)):
+        _run(["umount", "--", str(target)], timeout=30)
+        audit(ctx, "storage.mount", "error", "mount not visible after mount; undone", peer)
+        raise HelperError("private_mount_namespace", _NAMESPACE_HELP)
+    audit(ctx, "storage.mount", "ok", f"{device} -> {target} ro={read_only}", peer)
+    return {"mounted": True, "target": str(target), "read_only": read_only}
+
+
+def _unmount_target(ctx: Context, raw: str) -> Path:
+    """A mount point Aurora may release: its own root, or a desktop media root.
+
+    Strictly checked in both cases (never a root itself, never a system path,
+    never a path outside the allowed roots) so the wider rule cannot be used to
+    unmount something the host needs.
+    """
+    if not raw:
+        raise HelperError("invalid_target", "Unmount target is required.")
+    candidate = Path(raw)
+    if not candidate.is_absolute():
+        raise HelperError("invalid_target", "Unmount target must be an absolute path.")
+    resolved = candidate.resolve(strict=False)
+    if str(resolved) in SYSTEM_TARGETS:
+        raise HelperError("protected_target", "Refusing to unmount a system path.")
+    for root in (ctx.mount_root, *EXTERNAL_UNMOUNT_ROOTS):
+        root_resolved = root.resolve()
+        if resolved == root_resolved:
+            raise HelperError("protected_target", "Refusing to unmount a shared root directory.")
+        if resolved.is_relative_to(root_resolved):
+            return resolved
+    raise HelperError(
+        "invalid_target",
+        "Unmount target is outside the Aurora mount root and outside the media roots Aurora manages.",
+    )
+
+
+def op_storage_unmount(ctx: Context, params: dict, peer: str = "") -> dict:
+    target = _unmount_target(ctx, str(params.get("target") or ""))
+    if not _is_mounted(str(target)):
+        raise HelperError("not_mounted", "That path is not a mount point.")
+    if ctx.dry_run:
+        audit(ctx, "storage.unmount", "dry-run", str(target), peer)
+        return {"unmounted": False, "dry_run": True}
+    try:
+        result = _run(["umount", "--", str(target)], timeout=45)
+    except subprocess.TimeoutExpired:
+        raise HelperError("busy", "Unmount timed out; the volume is probably in use.") from None
+    if result.returncode != 0:
+        message = (result.stderr or result.stdout or "unmount failed").strip()
+        if "busy" in message.lower() or result.returncode == 32:
+            raise HelperError("busy", "The volume is in use; Aurora will not force-unmount it.")
+        raise HelperError("unmount_failed", message[:300])
+    audit(ctx, "storage.unmount", "ok", str(target), peer)
+    return {"unmounted": True}
+
+
+def op_storage_eject(ctx: Context, params: dict, peer: str = "") -> dict:
+    device = str(params.get("device") or "")
+    if not DEVICE_RE.match(device):
+        raise HelperError("invalid_device", "Device path is not an acceptable block device path.")
+    if _device_mountpoint(device):
+        raise HelperError("still_mounted", "Unmount the device before ejecting.")
+    parent = Path("/sys/class/block") / Path(device).name
+    removable = False
+    try:
+        node = parent
+        for _ in range(4):
+            flag = node / "removable"
+            if flag.exists():
+                removable = flag.read_text().strip() == "1"
+                break
+            node = node.parent
+    except OSError:
+        removable = False
+    if not removable:
+        raise HelperError("not_removable", "The kernel does not report this device as removable.")
+    if ctx.dry_run:
+        return {"ejected": False, "dry_run": True}
+    if shutil.which("udisksctl"):
+        result = _run(["udisksctl", "power-off", "-b", device], timeout=45)
+    elif shutil.which("eject"):
+        result = _run(["eject", device], timeout=45)
+    else:
+        raise HelperError("not_supported", "No eject utility (udisksctl or eject) is installed.")
+    if result.returncode != 0:
+        raise HelperError("eject_failed", (result.stderr or result.stdout).strip()[:300])
+    audit(ctx, "storage.eject", "ok", device, peer)
+    return {"ejected": True}
+
+
+def _grant_tree(root: Path, uid: int, gid: int, *, recursive: bool) -> tuple[int, int, bool]:
+    """Give ``uid``/``gid`` ownership of a mounted drive, without following links.
+
+    Ownership is what decides whether the unprivileged API can write: on ext4,
+    xfs, btrfs and f2fs there is no mount option to override it, so a drive
+    formatted on another machine arrives owned by whatever uid that machine
+    used. Only the owner bits are ever added, so an existing permission scheme
+    is preserved rather than replaced with a blanket mode.
+
+    Returns ``(changed, skipped, truncated)``.
+    """
+    changed = 0
+    skipped = 0
+    seen = 0
+    stack: list[Path] = [root]
+    limit = GRANT_ENTRY_LIMIT if recursive else 1
+    while stack:
+        current = stack.pop()
+        if seen >= limit:
+            return changed, skipped, True
+        seen += 1
+        try:
+            info = os.lstat(current)
+        except OSError:
+            skipped += 1
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            # Never chown or follow a link: it may point anywhere.
+            continue
+        is_dir = stat.S_ISDIR(info.st_mode)
+        try:
+            if info.st_uid != uid or info.st_gid != gid:
+                os.chown(current, uid, gid, follow_symlinks=False)
+                changed += 1
+            mode = stat.S_IMODE(info.st_mode)
+            wanted = mode | (0o700 if is_dir else 0o600)
+            if wanted != mode:
+                os.chmod(current, wanted, follow_symlinks=False)
+        except OSError:
+            skipped += 1
+        if recursive and is_dir:
+            try:
+                with os.scandir(current) as entries:
+                    for entry in entries:
+                        try:
+                            if entry.is_symlink():
+                                continue
+                        except OSError:
+                            continue
+                        stack.append(Path(entry.path))
+            except OSError:
+                skipped += 1
+    return changed, skipped, False
+
+
+def op_storage_grant_access(ctx: Context, params: dict, peer: str = "") -> dict:
+    """Make a mounted drive readable and writable by Aurora's service user.
+
+    Only an existing mount point inside Aurora's own mount root is accepted, and
+    the owner is always the data directory's owner - never a uid the caller
+    names, so this cannot be used to hand a drive to an arbitrary account.
+    """
+    target = _resolve_inside(Path(str(params.get("target") or "")), ctx.mount_root)
+    recursive = bool(params.get("recursive"))
+    if not _is_mounted(str(target)):
+        raise HelperError("not_mounted", "That path is not a mount point, so there is nothing to repair.")
+    if not target.is_dir():
+        raise HelperError("invalid_target", "The mount point is not a directory.")
+    uid, gid = _owner_ids(ctx)
+    if uid == 0:
+        raise HelperError(
+            "unknown_service_user",
+            "Aurora's data directory belongs to root, so the helper cannot tell which user "
+            "needs access. Run deploy/install.sh, which fixes the ownership.",
+        )
+    if ctx.dry_run:
+        return {"changed": 0, "skipped": 0, "truncated": False, "dry_run": True, "uid": uid, "gid": gid}
+    changed, skipped, truncated = _grant_tree(target, uid, gid, recursive=recursive)
+    audit(
+        ctx, "storage.grant_access", "ok",
+        f"{target} uid={uid} gid={gid} recursive={recursive} changed={changed} skipped={skipped}",
+        peer,
+    )
+    return {
+        "changed": changed,
+        "skipped": skipped,
+        "truncated": truncated,
+        "recursive": recursive,
+        "uid": uid,
+        "gid": gid,
+        "target": str(target),
+    }
+
+
+def op_service_action(ctx: Context, params: dict, peer: str = "") -> dict:
+    unit = str(params.get("unit") or "")
+    action = str(params.get("action") or "")
+    if unit not in SERVICE_ALLOWLIST or not UNIT_RE.match(unit):
+        raise HelperError("not_allowlisted", "That service is not in Aurora's allowlist.")
+    if action not in {"start", "stop", "restart"}:
+        raise HelperError("invalid_action", "Unsupported service action.")
+    if ctx.dry_run:
+        return {"dry_run": True, "unit": unit, "action": action}
+    result = _run(["systemctl", action, unit], timeout=90)
+    audit(ctx, f"service.{action}", "ok" if result.returncode == 0 else "error", unit, peer)
+    if result.returncode != 0:
+        raise HelperError("service_failed", (result.stderr or result.stdout).strip()[:300])
+    return {"unit": unit, "action": action, "ok": True}
+
+
+def op_app_package(ctx: Context, params: dict, peer: str = "") -> dict:
+    package = str(params.get("package") or "")
+    action = str(params.get("action") or "")
+    if package not in PACKAGE_ALLOWLIST:
+        raise HelperError("not_allowlisted", "That package is not in Aurora's catalogue allowlist.")
+    if action not in {"install", "remove"}:
+        raise HelperError("invalid_action", "Unsupported package action.")
+    if not shutil.which("apt-get"):
+        raise HelperError("not_supported", "apt-get is unavailable on this system.")
+    if ctx.dry_run:
+        return {"dry_run": True, "package": package, "action": action}
+    env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+    argv = ["apt-get", "-y", "--no-install-recommends", action if action == "install" else "remove", package]
+    if action == "install":
+        _run(["apt-get", "update"], timeout=180)
+    result = subprocess.run(argv, capture_output=True, text=True, shell=False, timeout=900, env=env)
+    audit(ctx, f"package.{action}", "ok" if result.returncode == 0 else "error", package, peer)
+    if result.returncode != 0:
+        raise HelperError("package_failed", (result.stderr or result.stdout).strip()[-400:])
+    return {"package": package, "action": action, "ok": True}
+
+
+OPERATIONS = {
+    "storage.mount": op_storage_mount,
+    "storage.unmount": op_storage_unmount,
+    "storage.eject": op_storage_eject,
+    "storage.grant_access": op_storage_grant_access,
+    "service.action": op_service_action,
+    "package.change": op_app_package,
+}
+
+
+def handle(ctx: Context, request: dict, peer: str = "") -> dict:
+    if not isinstance(request, dict):
+        raise HelperError("invalid_request", "Request must be a JSON object.")
+    if int(request.get("protocol") or 0) != PROTOCOL:
+        raise HelperError("protocol_mismatch", "Unsupported helper protocol version.")
+    action = str(request.get("action") or "")
+    handler = OPERATIONS.get(action)
+    if handler is None:
+        raise HelperError("not_allowlisted", "Unknown or disallowed operation.")
+    params = request.get("params") or {}
+    if not isinstance(params, dict):
+        raise HelperError("invalid_request", "Params must be an object.")
+    return handler(ctx, params, peer)

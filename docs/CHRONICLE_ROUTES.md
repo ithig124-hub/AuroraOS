@@ -1,0 +1,117 @@
+# Chronicle v1 routes and auto-connect for AuroraOS (ODYSSEY 1.0.4)
+
+This adds the server side of the Chronicle Android app, plus automatic discovery
+of Chronicle on the local network. It is additive: no existing AuroraOS table,
+route or file behaviour is changed.
+
+## Files
+
+| File | Status | What it does |
+| --- | --- | --- |
+| `backend/aurora_api/routes/chronicle.py` | new | HTTP routes under `/api/chronicle/v1` |
+| `backend/aurora_services/chronicle.py` | new | storage, SHA-256 verification, items, albums, trash, paired devices |
+| `backend/aurora_services/chronicle_link.py` | new | background auto-discovery and connection state |
+| `backend/aurora_api/routes/status.py` | changed | `/api/v1/status/bar` for the top status bar |
+| `backend/aurora_api/app.py` | changed | mounts the Chronicle router and starts the discovery loop |
+| `migrations/009_chronicle.sql` | new | additive tables for items, uploads, devices, albums; `last_ip` on devices |
+| `migrations/010_chronicle_pairing.sql` | new | additive table for short-lived same-Wi-Fi pair requests |
+| `deploy/avahi/aurora-chronicle.service` | new | advertises `_chronicle._tcp` and `_aurora._tcp` on the LAN |
+| `docs/api.md` | changed | Chronicle and status bar sections added |
+| `tests/test_chronicle.py` | new | pytest coverage for every route and failure case |
+| `tests/test_chronicle_link.py` | new | auto-connect, device presence, revoke and status bar tests |
+| `scripts/chronicle_smoke.py` | new | live smoke test against a running AuroraOS |
+
+The migration runs automatically at startup. `deploy/setup.sh` and
+`deploy/update.sh` install the Avahi service file when Avahi is present.
+
+## Phone app note (Chronicle 1.2.0)
+
+Chronicle 1.0.0 and 1.1.0 set `android:usesCleartextTraffic="false"` in the Android manifest and had no network security config. Android therefore blocked every plain `http://` call to `http://homecloud.local:8788` or `http://<pi-ip>:8788`, and pairing failed even though the server routes were correct. Chronicle 1.1.1 sets `usesCleartextTraffic="true"` with a network security config that permits cleartext, and the app's own address check still refuses plain HTTP to public internet hosts. Use Chronicle 1.2.0 (`Chronicle-1.2.0-debug.apk`).
+
+## Same-Wi-Fi pairing (ODYSSEY 1.0.4, Chronicle 1.2.0)
+
+1. Aurora offers a short-lived pair request (10 minutes, one-time token). `GET /pair-request` returns the open request. When no phone is connected, Aurora creates one automatically, so no click is needed on the Pi.
+2. The unpaired Chronicle app finds Aurora on the same Wi-Fi with Android network service discovery (`_aurora._tcp` and `_chronicle._tcp` published by Avahi on port 8788) and also tries `http://homecloud.local:8788`. It polls `GET /pair-request` about every 3.5 seconds while it is running and not paired.
+3. When a request is pending, the app shows an Android notification and an in-app prompt: "Connect to <server>?". Tap **Connect** and the app calls `POST /devices/pair` with `requestId` and `pairToken` and no invite code. Aurora marks the request accepted, issues the device token, and the phone is connected at once. **Not now** calls `POST /pair-request/decline`; Aurora waits 45 seconds before offering a new request.
+4. If `AURORA_CHRONICLE_PAIR_CODE` is set on Aurora, the request says `codeRequired: true` and the Connect prompt asks for that code; the default setup asks for nothing. Manual pairing with an invite code still works, and the Pairing screen lists any Aurora found on the Wi-Fi under "Found on this Wi-Fi".
+5. On the Aurora side the Chronicle page calls `GET /pair-request` every 4 seconds and shows whether a phone is waiting, connected or declined. **Send pair request** calls `POST /pair-request` to send a fresh request now, even if a phone is already connected.
+
+## Auto-connect: no address typed into Aurora
+
+1. **Phone presence.** Every authenticated Chronicle API call (a valid
+   `Authorization: Bearer <deviceToken>` from a paired phone) updates the
+   device's `last_seen_at` and `last_ip`. A phone seen within 90 seconds counts
+   as connected.
+2. **LAN discovery.** While no phone is online, a background thread probes
+   localhost ports, remembered peer addresses, ARP neighbours and mDNS
+   `_chronicle._tcp` services for `GET /api/chronicle/v1/health` with a
+   `serverId` that is not Aurora's own.
+3. **State on screen.** The top status bar and the Chronicle page show
+   `Connected` or `Not connected`, with the reason. When Chronicle is absent
+   the message says so and the loop keeps trying every 8 seconds. `Check now`
+   runs a check immediately.
+
+Optional environment variables:
+
+- `AURORA_BIND=0.0.0.0` so the phone can reach Aurora on the LAN (the systemd
+  unit already sets this; a manual run defaults to `127.0.0.1`).
+- `AURORA_PORT=8788` (default).
+- `AURORA_CHRONICLE_PAIR_CODE=<code>` is optional. When set, pairing requires
+  that code. When unset, any non-empty invite code pairs a device. The code is
+  never returned by the status endpoints.
+- `AURORA_CHRONICLE_PEERS=http://host:port,http://other:port` is an optional
+  extra list of LAN peers to probe; normally nothing needs to be set.
+
+## Routes
+
+Base path: `/api/chronicle/v1`.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/health` | Identity check for pairing: `status`, `service`, `apiVersion`, `serverId`, `serverName` |
+| GET | `/status` | Auto-connect state, server URLs, pairing hint; no auth |
+| POST | `/status/check` | Run discovery and presence check now |
+| GET | `/pair-request` | Open same-Wi-Fi pair request; creates one automatically when no phone is connected. Returns `pending`, `requestId`, `pairToken`, `state`, `reason`, `expiresAt`, `serverId`, `serverName`, `codeRequired`, `paired`, `connected` |
+| POST | `/pair-request` | Send a fresh pair request now (dashboard button) |
+| POST | `/pair-request/decline` | Phone declines `{requestId}`; `pending` stays false for 45 seconds |
+| POST | `/devices/pair` | Pair a device. Body: `inviteCode` (manual flow) or `requestId` + `pairToken` (same-Wi-Fi request, no code typed); returns `deviceId`, `deviceToken`, `serverId`, `serverName`, `requestId` |
+| GET | `/devices` | Paired devices with `online`, `lastSeenAt`, `lastIp` |
+| POST | `/devices/{id}/revoke` | Forget a paired device |
+| GET | `/capabilities` | Server identity, features, `chunkLimitBytes` (4 MiB), disk totals |
+| GET | `/items?parentId=&cursor=&query=&filter=&limit=` | List items. `filter`: `image`, `video`, `folder`, `file`. Photo/video and search cover the archive; plain listing covers one folder. Returns `{items, nextCursor}` |
+| GET | `/items/{id}/content` | Original file bytes |
+| GET | `/items/{id}/thumbnail` | JPEG thumbnail for an image item (Pillow, 480 px box, cached) |
+| PATCH | `/items/{id}` | Rename, move or set tags. `revision` is optional; a stale one is `409 stale_revision` |
+| POST | `/folders` | Create folder `{name, parentId}` |
+| POST | `/uploads` | Start upload `{name, parentId, sizeBytes, mimeType, sha256, idempotencyKey}`. Same key returns the same session |
+| PUT | `/uploads/{id}/chunk?offset=N` | Append raw bytes at the acknowledged offset. 4 MiB max per chunk |
+| GET | `/uploads/{id}` | Upload state, acknowledged offset, expiry (24 h) |
+| POST | `/uploads/{id}/commit` | Re-read the part file, check size and SHA-256, store the item. Returns `{itemId, verified, sizeBytes, sha256}` |
+| POST | `/trash` | Soft-delete one item `{itemId}` |
+| POST | `/restore` | Restore one item `{itemId}` |
+| POST | `/trash/empty` | Delete Aurora's own copies of trashed items |
+| GET | `/albums` | List albums with their item IDs |
+| POST | `/albums` | Create album `{name}` |
+| POST | `/albums/{id}/items` | Link an existing item `{itemId, order}`; no bytes are copied |
+
+## Rules kept
+
+- **"Backed up" only after verification.** `commit` hashes the whole stored
+  file. `verified` is `true` only when the SHA-256 matches what the phone sent.
+  A mismatch is `409 checksum_mismatch`, and no item is created.
+- **Phone originals are never touched.** The phone only reads its files. Emptying
+  Aurora's trash deletes Aurora's own stored copy only.
+- **No public links, no face recognition.** Files are stored under
+  `<data_dir>/chronicle/files/<item_id>` and only served through the item routes.
+- **No phone paths are trusted.** The app sends a name and an item parent ID, never
+  a filesystem path.
+
+## Test commands
+
+```bash
+cd aurora
+PYTHONPATH=backend python -m pytest tests/test_chronicle.py tests/test_chronicle_link.py tests/test_files.py -q
+# live smoke test (start Aurora first on port 8799 or your own port)
+PYTHONPATH=backend python -m uvicorn aurora_api.app:app_factory --factory --host 127.0.0.1 --port 8799
+python scripts/chronicle_smoke.py http://127.0.0.1:8799
+```

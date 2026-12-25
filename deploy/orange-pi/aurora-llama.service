@@ -1,0 +1,34 @@
+[Unit]
+Description=Aurora local language model (llama.cpp, OpenAI-compatible)
+Documentation=file://@LLAMA_DIR@/README.md
+After=network.target
+# The board has 2 GB. Refuse to start rather than let the model starve Aurora.
+ConditionPathExists=@MODEL_DIR@/@MODEL_FILE@
+
+[Service]
+Type=simple
+User=@SERVICE_USER@
+Group=@SERVICE_USER@
+WorkingDirectory=@MODEL_DIR@
+ExecStart=@LLAMA_DIR@/build/bin/llama-server \
+    --model @MODEL_DIR@/@MODEL_FILE@ \
+    --host 127.0.0.1 \
+    --port @PORT@ \
+    --ctx-size @CTX@ \
+    --threads @THREADS@ \
+    --parallel 1
+Restart=on-failure
+RestartSec=5
+# Leave the operating system and Aurora room to work. A 0.5B Q4_K_M model and a
+# 2k context fit under this; a 1.5B model will be killed here, which is the
+# honest outcome on a 2 GB board instead of an OOM that takes Aurora with it.
+MemoryMax=1200M
+Nice=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=@MODEL_DIR@
+
+[Install]
+WantedBy=multi-user.target

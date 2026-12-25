@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""aurora-helper — privileged, allowlisted operations for Aurora.
+
+Usage:
+  aurora-helper serve            run the unix-socket service (systemd uses this)
+  aurora-helper self-test        validate policy wiring without touching the OS
+  aurora-helper --version
+
+This program never accepts a shell command. Operations are fixed in
+aurora_helper.policy and validated against a compile-time allowlist.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from aurora_helper import policy, server  # noqa: E402
+
+
+def main(argv: list[str]) -> int:
+    if "--version" in argv:
+        from aurora_helper import __version__
+
+        print(f"aurora-helper {__version__}")
+        return 0
+    if "self-test" in argv:
+        ctx = policy.Context(
+            data_dir=Path(os.environ.get("AURORA_DATA_DIR", "/var/lib/aurora")),
+            mount_root=Path(os.environ.get("AURORA_MOUNT_ROOT", "/mnt/aurora/drives")),
+            db_path=Path(os.environ.get("AURORA_DB", "/var/lib/aurora/aurora.db")),
+            dry_run=True,
+        )
+        for action in ("storage.mount", "rm -rf /", "service.action"):
+            try:
+                policy.handle(ctx, {"protocol": 1, "action": action, "params": {}}, peer="self-test")
+                print(f"{action}: unexpectedly accepted")
+            except policy.HelperError as exc:
+                print(f"{action}: rejected ({exc.code})")
+        print("allowlist loaded:", ", ".join(sorted(policy.OPERATIONS)))
+        if os.name == "posix":
+            if policy.mount_namespace_private():
+                print("mount namespace: PRIVATE -- mounts will not be visible to the host")
+                print("  remove the sandboxing options listed in deploy/aurora-helper.service")
+            else:
+                print("mount namespace: host (shared with PID 1)")
+        return 0
+    if "serve" in argv or len(argv) == 1:
+        server.serve()
+        return 0
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

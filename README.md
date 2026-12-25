@@ -1,14 +1,216 @@
-# AuroraOS ODYSSEY
+# AURORA
 
-Home server OS for the Raspberry Pi 5 and similar boards. Source and prebuilt frontend ship inside the release ZIP asset attached to each GitHub Release in this repository.
+**Your home. Your data. Your OS.**
 
-## Wireless updates
+Aurora is a browser-first, local-first home server for single-board computers such as the Orange Pi Zero 3 (2 GB) and the Raspberry Pi 5. It runs alongside an existing Armbian/Debian (Raspberry Pi OS 64-bit) installation, needs no desktop environment, and never formats, repartitions or erases storage.
 
-Aurora's Settings -> Update Centre reads the latest published release from this repository's Releases page (`releases/latest`), downloads the `ODYSSEY-AuroraOS-<version>.zip` asset, verifies its `VERSION`, snapshots the installed version and restarts itself. If the new version does not answer, Aurora rolls back by itself.
+**Current release: ODYSSEY 1.0.4.** Near-black panels with crimson, teal and gold accents (ODYSSEY Dark is the default look), a top status bar (time, Wi-Fi, battery, Chronicle connected or not), a Chronicle page with LAN auto-discovery that always loads even when Chronicle is off or the status probe fails, the Chronicle phone API at `/api/chronicle/v1`, Google Drive uploads into the `CHILLDRIVE` folder, wireless updates from GitHub Releases of `ithig124-hub/AuroraOS`, plus the 2 GB memory guard. 1.0.2 makes updates work on a real Raspberry Pi: the updater replaces file contents inside the folders the service user owns (so `/opt/aurora` can stay root-owned), checks restart permission with sudo before changing anything, restores the files and shows the exact cause and fix command when a restart fails, verifies the running version after a manual update, and adds a Diagnostics panel with Copy diagnostics to Update Centre. 1.0.3 fixes the Vault on a real Pi: a plugged-in USB drive is approved read/write and mounted automatically (or taken over from a desktop mount under /media, /run/media or /mnt), ownership is repaired so Aurora's service user can read and write it, the Vault opens on the detected drive instead of the system library, and the local library works even though it lives under /var/lib/aurora. It also ships with Chronicle 1.1.1, whose Android app allows plain http:// to the Pi on the home LAN again (Android had blocked cleartext traffic, so the app could never reach the server). 1.0.4 keeps the Vault on the connected drive at all times: while a USB drive is detected the Vault lists only drives, never the system library, and a call that asks for the old library location is moved to the drive. 1.0.4 also adds same-Wi-Fi pairing: Aurora offers a short-lived pair request at `/api/chronicle/v1/pair-request`, and the Chronicle 1.2.0 app finds Aurora on the Wi-Fi by itself (`_aurora._tcp` / `_chronicle._tcp`), shows a notification and a Connect prompt, and pairs with one tap and no typed code. The Chronicle page has a Send pair request button.
 
-The repository and its release assets are public, so a Pi running Aurora needs no GitHub token. An optional token can be saved in Update Centre for private forks.
+![Aurora dashboard](docs/screenshots/home.png)
 
-## Releases
+## What is here
 
-- **v1.0.1** (current): fixes the Chronicle page crash, fixes wireless update checks and the service restart, adds Google Drive sign-in and uploads into the `CHILLDRIVE` folder.
-- **v1.0.0**: first ODYSSEY release (Chronicle auto-connect, status bar, ODYSSEY Dark theme).
+| Area | Implemented |
+| --- | --- |
+| **Dashboard** | Live CPU, memory, temperature, network, uptime, storage and audit activity |
+| **Storage Manager** | Plug-in drives only — USB, SD/eMMC, removable and hotplug hardware and anything already mounted under `/media`; internal disks are never listed and no setting widens it. Stable UUID identities, automatic read/write mount of a detected drive (with take-over of a desktop mount), one folder per drive under `/mnt/aurora/drives` named after the drive, manual approve/mount/unmount/eject, honest unsupported states, a report of what discovery ignored or left out, an on-demand space audit (biggest files, heaviest folders), a duplicate finder and a daily growth history that projects the date this disk runs out |
+| **Vault** | Uses a plugged-in USB drive as the Vault, always: while a drive is detected the only Vault locations are drives and no Vault route can reach the system library; the library is used only when no drive is connected. With scoped file management: upload, download, folders, rename, copy/move jobs, filtering of the folder on screen, a recursive name search over a whole location, a search *inside* text files that returns the matching lines, both with bounds they admit to, favourites, safe previews, per-volume trash |
+| **Backup Centre** | Persistent archives, SHA-256 integrity checks, on-demand or scheduled verification of the newest archive, read-only browsing of an archive's contents, a restore *rehearsal* that extracts a sample, compares it with the manifest and discards it, retention that previews what it will delete (and then runs on purpose), restore preview with confirmation token, selected restore into a new folder |
+| **App Garden** | 39 curated Debian packages and services across 17 categories — sharing, access, sync, media, network, security, storage, containers, databases, downloads, music, printing, web, monitoring, backup, hardware, utilities — with compatibility/resource checks, real systemd state, journal logs, allowlisted actions, category filters with counts, an installed-only filter, sorting by lightness or name, and an Open button for services that serve their own web page |
+| **Observatory** | Bounded metric history, per-core CPU, processes, service state and restart for curated units, network, searchable redacted logs |
+| **Automation** | Explicit rules (backup, archive verification, archive rehearsal, low space, trash cleanup, service restart, opt-in webhook) with local execution history |
+| **Notebook** | A Notion-style notebook: nested markdown pages with tags, pinning and icons, full search over title/body/tag, `[[page links]]` with a backlinks panel and a link picker, nine page templates, a dated journal page, tickable to-dos, a contents panel, focus mode, page history with restore, a rich-text editor that still saves markdown, autosave with revision conflicts, trash and restore, and export/import as `.md` files in the library |
+| **Focus Mode** | A focus timer with short and long breaks, saveable presets and a daily goal; sessions recorded with what was planned and what actually happened, grouped by local day, with a streak, a seven-day chart and a history you can clear. Synthesised ambience (rain, forest, ocean, wind, night) plays only while the timer runs |
+| **Utilities** | Calculator with keyboard input, history and a live preview; stopwatch and countdown with notifications; a month calendar with local events; distance, mass, volume, temperature and storage conversion; offline QR codes you can download; clipboard history; network addresses and a local round-trip check |
+| **Aurora Daily** | A photograph, an astronomy, science, nature and engineering fact, and the moon's phase — all chosen from bundled content by the date, so it works with no internet at all |
+| **Chronicle** | Phone auto-connect without typing an address into Aurora: a paired phone counts as connected while it calls the API, and a background loop probes localhost, remembered peer addresses, ARP neighbours and mDNS `_chronicle._tcp` for `/api/chronicle/v1/health`. The top bar and Chronicle page show connected or not, and keep trying every 8 s while Chronicle is absent. API: `/api/chronicle/v1` (health, status, pair, pair-request, devices, items, uploads, albums, trash). Same-Wi-Fi pairing offers a short-lived request that Chronicle 1.2.0 accepts with one tap. |
+| **Nature Studio** | 22 full themes (palette, photography, typography and surfaces; default ODYSSEY Dark), 13 accents (default crimson/teal/gold), glass and radius tuning, uploaded wallpapers with thumbnails, idle screensaver |
+| **Aether** | The owner's startpage, bundled and served at `/aether/` as a tab in the shell: clock and lunar date, search, bookmarks, notes, to-dos, timer, calendar, quote and AI mini-apps, plus a full-screen control that hands it the whole display. Its now-playing music widget is hidden in there, because only its browser extension can feed it. It is a separate document with its own Content-Security-Policy, framed by Aurora, and the one screen in Aurora that loads anything from the internet (web fonts, wallpapers, bookmark icons, weather, and an AI key you enter yourself) |
+| **Settings** | Local access, storage policy, backup defaults, notifications with optional phone push to an ntfy topic, network, a read-only system self-check, compatibility, config export, recovery |
+| **Access model** | No login or passcode: one local administrator, open to the LAN, cross-origin write rejection, scoped file paths, helper allowlist, audit log |
+| **Privileged helper** | Unix socket, peer-uid check, fixed operation allowlist, identity revalidation, no shell interface |
+| **Sports tracker** | Personal Hub: run, walk, cycle and gym sessions in `hub_sport_sessions`; phone-GPS recording with a live distance, moving time, current pace and pause/stop; manual entry; per-session map, 1 km / 400 m / 100 m splits, elevation, calories estimate; weekly goal ring and streak, monthly totals, 7-day and 12-week charts, personal records, history with delete; GPX export and import. Opens from the Sports Centre room (not added to the default dock, so the dock contract stays as tested) |
+| **Google Drive** | Page `#/gdrive` (nav: Google Drive). One-time Google OAuth client setup in the page, then **Connect Google Drive** signs in at Google's own page, searches Drive for the folder named `CHILLDRIVE`, remembers its id on the Pi and uploads files from the browser straight into it in 4 MB resumable pieces with progress and plain-word errors. No Google password ever touches Aurora; client id, client secret and token stay owner-only in `/var/lib/aurora/gdrive/` |
+| **Wireless updates & memory guard** | Settings → Update Centre reads the latest published release from GitHub (`ithig124-hub/AuroraOS` via the public Releases API), shows the release name, notes and asset size, downloads the release ZIP asset when you press **Update now**, snapshots the previous version, restarts `aurora-api` through a narrow sudo rule and rolls back by itself when the new version does not start. Public repo: no token needed; an optional GitHub token can be saved in Update Centre for a private fork. Update Centre and Settings → Memory guard keep the 2 GB board protected and log what they did |
+| **Tests & docs** | Pytest backend/security suites, Playwright browser smoke tests with axe-core accessibility scans and keyboard-only traversal, helper unix-socket tests, install/recovery/threat-model docs |
+
+Aurora is a **working prototype**, not a finished operating system. See [Status and limits](#status-and-limits).
+
+## Start on the Raspberry Pi 5 (from the ODYSSEY ZIP)
+
+This ZIP contains the prebuilt frontend (`frontend/dist`), so the Pi does not need Node. It needs Python 3.11+ and `python3-venv` (both on Raspberry Pi OS 64-bit).
+
+```bash
+unzip ODYSSEY-AuroraOS-1.0.4.zip
+cd aurora-1.0.4
+sudo bash deploy/setup.sh
+```
+
+`setup.sh` installs the OS packages and Avahi, sets the LAN name (`homecloud.local`), builds a venv in `/opt/aurora`, installs and starts the `aurora-api` and `aurora-helper` services, and prints the address. Open `http://homecloud.local:8788/` (or `http://<pi-ip>:8788/`) from any browser on the same Wi-Fi. The service listens on `0.0.0.0:8788`, so the phone can reach it.
+
+Already have Aurora installed on the Pi from the older ZIP? Unzip the new ZIP on the Pi (it unpacks into its own folder, `aurora-1.0.4`, so it never merges with an older `aurora` folder) and run:
+
+```bash
+cd aurora-1.0.4
+bash deploy/update.sh --check   # optional: shows what differs, no root
+sudo bash deploy/update.sh      # installs ODYSSEY 1.0.4, restarts, verifies version 1.0.4
+```
+
+The script prints each step in plain words. It is safe to run twice. At the end it asks `/api/health` which version is answering and stops with an error if it is not 1.0.4. If the version on screen still looks old, reload the page once with Ctrl+Shift+R. If you run the update from the old folder by mistake, it refuses to downgrade. To see why an update failed, open Settings -> Update Centre -> Diagnostics and press **Copy diagnostics**; also run `sudo journalctl -u aurora-api -n 60 --no-pager` on the Pi.
+
+Manual run without installing (useful for a first look):
+
+```bash
+cd aurora
+python3 -m venv .venv
+.venv/bin/pip install -r backend/requirements.txt
+AURORA_BIND=0.0.0.0 PYTHONPATH=backend .venv/bin/python -m uvicorn \
+  --factory aurora_api.app:app_factory --host 0.0.0.0 --port 8788
+```
+
+### Chronicle pairing on the phone
+
+Install **Chronicle 1.1.1** (`Chronicle-1.1.1-debug.apk` from the same Drive folder). Earlier builds set `usesCleartextTraffic=false` in the Android manifest, so Android refused every plain `http://` call to the Pi and pairing failed with a generic "Cannot reach Aurora". 1.1.1 allows cleartext for the home LAN while the app still refuses plain HTTP to public internet addresses.
+
+Open the ODYSSEY app → Settings → Pairing → add server → type the address shown on Aurora's Chronicle page (usually `http://homecloud.local:8788` or `http://<pi-ip>:8788`). Invite code: any text (for example `aurora`) unless `AURORA_CHRONICLE_PAIR_CODE` is set on the Pi. Tap **Check server** (it calls `/api/chronicle/v1/health`), then **Approve and pair**. The phone stores its device token; Aurora lists it under Chronicle → Paired devices and the top bar changes to **Chronicle connected**. To disconnect, press **Forget** on the device in Aurora or clear the server on the phone.
+
+If the Chronicle page opens while Chronicle is off, on another network or while the status probe is failing, it still loads: the page shows **Chronicle is not running** (or **Chronicle status unavailable**), the status bar shows **Not connected** / **Unavailable**, and an error boundary catches any render error instead of blanking the screen.
+
+### Google Drive: the CHILLDRIVE folder
+
+Aurora cannot ship a Google OAuth client for your account, so you create one free OAuth client once in Google Cloud and paste its two values into Aurora's Google Drive page:
+
+1. Open `console.cloud.google.com`, pick or create a project, then **APIs & Services → Library → Google Drive API → Enable**.
+2. **APIs & Services → OAuth consent screen**: External, add your own Gmail as a test user, add scope `https://www.googleapis.com/auth/drive`, then set Publishing status to **In production** so the sign-in token does not expire after 7 days. For your own account, click **Advanced → Go to app** past the "unverified app" warning.
+3. **APIs & Services → Credentials → Create credentials → OAuth client ID**. Choose **Web application** and add the Authorized redirect URI shown on Aurora's Google Drive page (`http://homecloud.local:8788/api/v1/gdrive/callback`, or the address you use + `/api/v1/gdrive/callback`). A **Desktop app** client also works: Aurora then uses the loopback URL `http://127.0.0.1:8788/api/v1/gdrive/callback` and you paste the link you land on after signing in.
+4. On the Google Drive page in Aurora paste the Client ID and Client Secret, press **Save OAuth client**, then press **Connect Google Drive** and sign in with Google. On the first connect Aurora searches your Drive for a folder named `CHILLDRIVE`, remembers its id on the Pi, and from then on every upload from the page goes into that folder. If the folder is missing, Aurora shows **CHILLDRIVE not found** and does not upload anywhere else until you create the folder and press **Find CHILLDRIVE again**.
+5. Pick one or more files. Large files are sent in 4 MB resumable pieces; each row shows progress, **Uploaded** and an **Open in Google Drive** link, or a plain-word error you can retry.
+
+Client ID, client secret and the sign-in token are stored only on the Pi in `/var/lib/aurora/gdrive/` with owner-only permissions (0600). **Disconnect Google Drive** removes the token.
+
+## Quick start (development)
+
+Requirements: Python 3.11+, Node 20+. No Docker, no root.
+
+```bash
+cd aurora
+
+# 1. Backend
+python3 -m venv .venv
+.venv/bin/pip install -r backend/requirements.txt -r backend/requirements-dev.txt
+
+# 2. Frontend
+cd frontend && npm install && npm run build && cd ..
+
+# 3. Run
+PYTHONPATH=backend .venv/bin/python -m uvicorn \
+  --factory aurora_api.app:app_factory --host 127.0.0.1 --port 8788
+```
+
+Open <http://127.0.0.1:8788/>. There is no login, passcode or first-run setup: the dashboard opens straight away.
+
+For UI development, run the API and `npm run dev` in `frontend/`; Vite proxies `/api` to port 8788.
+
+On Windows this repository was developed with a portable Node build and a Python venv; the privileged helper and mount actions are honestly reported as unavailable there.
+
+## Install on the Orange Pi
+
+```bash
+# On the Pi, from the repository checkout:
+sudo bash deploy/setup.sh
+```
+
+`deploy/setup.sh` installs the OS packages, names the machine `homecloud` and installs Avahi so it answers at **<http://homecloud.local:8788/>**, uses the prebuilt frontend (or builds it if missing), runs the installer and waits until the API answers. Browse to that address (or `http://<device-ip>:8788/`) — that is the whole setup. There is no login, no password and no setup code. It is safe to re-run and leaves `/var/lib/aurora` alone. Use `sudo AURORA_HOSTNAME=attic bash deploy/setup.sh` for another name — the choice is remembered on later runs — or `AURORA_NO_HOSTNAME=1` / `AURORA_NO_AVAHI=1` to skip the rename or mDNS.
+
+Copying a newer Aurora folder onto the Pi does not change the running install by itself: the services read `/opt/aurora` and `/usr/lib/aurora`. In the folder you copied, run `./deploy/update.sh --check` (no root: what differs, whether the frontend build is stale, whether a systemd drop-in is sandboxing the helper) and then `sudo ./deploy/update.sh`, which installs, restarts both services and prints what is now running. See [docs/install.md](docs/install.md#updating).
+
+Want HTTPS? `sudo bash deploy/https.sh` adds nginx on port 443 with a local certificate authority; `--revert` puts Aurora back on plain HTTP, and `bash deploy/https.sh --status` says why a device cannot reach it (needs no root, changes nothing).
+
+Because there is no login, every device that can reach the interface has full administrator access. Keep Aurora on a trusted LAN, do not forward the port, and use `AURORA_BIND=127.0.0.1` if it should only be reachable from the Pi itself.
+
+The install creates an `aurora` service user, a venv in `/opt/aurora`, data in `/var/lib/aurora`, installs the helper in `/usr/lib/aurora`, and enables two systemd units. It **does not** touch block devices, partitions, boot configuration or the base OS. See [docs/install.md](docs/install.md) for details, HTTPS and firewall guidance.
+
+## Safety guarantees
+
+- No code path calls `mkfs`, `parted`, `wipefs`, `fsck -y`, `dd`, or a destructive equivalent. Formatting endpoints do not exist.
+- A newly detected drive is never mounted automatically. Only an explicitly approved stable identity can be mounted, and it is revalidated immediately before the action.
+- Unknown or unreadable devices stay unmounted. A failed read-only mount never falls back to writable.
+- The browser never sends a shell command. The helper accepts structured operations from a fixed allowlist over a unix socket and checks the caller's uid.
+- Busy unmounts fail with an explanation instead of forcing.
+- Restores are previewed, require a short-lived confirmation token, verify the archive checksum, and write into a new folder rather than overwriting data.
+- Telemetry does not exist and webhooks are off until explicitly enabled. The
+  bundled Aether startpage is the only screen that loads anything from the
+  internet; it is trusted same-origin code, options of it are opt-in, and the
+  rest of Aurora makes no outbound request on its own.
+
+## Repository layout
+
+```
+aurora/
+  backend/aurora_api/          FastAPI routes, config, DB migrations
+  backend/aurora_services/     storage, metrics, files, backups, apps, jobs...
+  privileged-helper/           allowlisted root operations over a unix socket
+  frontend/                    React + TypeScript static UI (Vite)
+  frontend/public/aether/      bundled Aether startpage, served at /aether/
+  migrations/                  forward-only SQLite schema
+  deploy/                      systemd units, installer, nginx TLS template
+  scripts/                     read-only diagnostics, dev runner, acceptance runner
+  tests/                       pytest safety/integration suites
+  docs/                        architecture, security, install, recovery, API...
+  var/                         local development data (ignored)
+```
+
+## Documentation
+
+- [Architecture](docs/architecture.md)
+- [Security and storage threat model](docs/security.md)
+- [Installation and administration](docs/install.md)
+- [Recovery and uninstall](docs/recovery.md)
+- [API reference](docs/api.md)
+- [Decisions and assumptions](docs/DECISIONS.md)
+- [Test plan, live acceptance runner and results](docs/tests.md)
+- [Benchmarks](docs/benchmarks.md)
+
+## Status and limits
+
+Verified on this development machine (Windows 11, 8 threads, 16 GB):
+
+- Open local access: no login screen, no session cookie, no passcode.
+- Cross-origin writes rejected; path traversal and symlink escapes rejected.
+- Live metrics against OS readings; unavailable sensors reported as `—`.
+- Storage discovery with the plug-in rule applied (an internal disk is
+  reported as filtered, never offered), approval policy, mount gating.
+- Vault upload/list/preview/rename/folder/copy job/trash/restore, plus name
+  search, content search, the duplicate finder (full-hash proof) and the
+  on-demand space audit, each including its caps.
+- Backup create, SHA-256 verify, contents browsing, restore rehearsal,
+  retention preview/apply, restore preview and confirmed restore.
+- Storage growth: daily readings recorded and a projection from two days of
+  history (verified in tests; the live instance has one day so far).
+- Settings, Nature preferences, automation rule creation and manual run
+  (including the archive-verification rule).
+- Focus Mode: sessions recorded, grouped by local day, streak and totals, one
+  session removed without clearing the rest, and a live record/read/remove round
+  trip in the acceptance runner.
+- The Daily, Focus and Utilities pages render in the browser suite: every
+  destination is walked at desktop and mobile size, with an axe-core WCAG scan
+  on each and no horizontal overflow.
+- A generated QR code decoded back to exactly the text that produced it.
+- The read-only system self-check, and phone push delivery over loopback.
+- Frontend type-check and production build.
+- Live acceptance runner: 19 PASS, 1 SKIP and 5 NOT RUN on this development
+  host (including one real backup/verify/restore/cleanup cycle).
+
+**Not verified here and labelled NOT RUN:**
+
+- Real USB hotplug, mount/unmount/eject on the Orange Pi.
+- The privileged helper on Linux hardware (unit files and policy are present; hardware acceptance is required).
+- Package install/remove and service control on a real systemd host.
+- HTTPS reverse proxy with a real certificate.
+- Sustained transfer, backup and restore performance on 2 GB hardware.
+
+The Orange Pi zero-copy/2 GB memory budget has not been measured. The observatory reports real samples; it does not invent a budget. Do not call this build production-ready until [docs/tests.md](docs/tests.md) hardware acceptance passes.
+
+## Licence and dependencies
+
+Aurora source is provided for this prototype under the MIT licence (see `LICENSE` if present; otherwise treat as unlicensed prototype code pending a decision). Python: FastAPI, Uvicorn, psutil, Pillow, python-multipart; tests add pytest, httpx and Playwright. Frontend: React, Vite, TypeScript, marked, DOMPurify, Turndown and `qrcode-generator` (MIT, Kazuhiko Arase) for the QR tool. Exact versions are recorded in `backend/requirements.txt`, `backend/requirements-dev.txt` and `frontend/package.json`.

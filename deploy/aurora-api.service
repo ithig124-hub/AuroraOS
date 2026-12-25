@@ -1,0 +1,73 @@
+[Unit]
+Description=Aurora local-first home server
+Documentation=https://github.com/aurora/aurora
+After=network-online.target
+Wants=network-online.target
+# The helper is optional: Aurora starts, discovers storage and serves the Vault
+# even when mount actions are unavailable.
+After=aurora-helper.service
+Wants=aurora-helper.service
+
+[Service]
+Type=simple
+User=aurora
+Group=aurora
+WorkingDirectory=/opt/aurora
+Environment="AURORA_DATA_DIR=/var/lib/aurora"
+# The packages live in /opt/aurora/backend (aurora_api, aurora_services); uvicorn
+# only adds the working directory, so without this it cannot import the app.
+Environment="PYTHONPATH=/opt/aurora/backend"
+Environment="AURORA_BIND=0.0.0.0"
+Environment="AURORA_PORT=8788"
+Environment="AURORA_HTTPS=0"
+Environment="AURORA_HELPER=/usr/lib/aurora/aurora-helper"
+Environment="AURORA_HELPER_ENABLED=1"
+Environment="AURORA_HELPER_SOCKET=/run/aurora/helper.sock"
+# Drives mount under a stable, readable path (docs/install.md): the helper
+# mounts into it and the Vault browses it, so both units must name the same
+# root. It is outside the data directory on purpose - it holds the owner's
+# files, not Aurora's own state.
+Environment="AURORA_MOUNT_ROOT=/mnt/aurora/drives"
+Environment="PYTHONUNBUFFERED=1"
+# Confirmed wireless updates replace the app files, then ask systemd for one
+# restart through the narrow sudoers rule deploy/install.sh writes. A watchdog
+# started by the update survives the restart (KillMode=process) and restores the
+# previous files when the new version does not answer with its own version.
+Environment="AURORA_UPDATE_RESTART_CMD=sudo -n /usr/bin/systemctl --no-block restart aurora-api.service"
+KillMode=process
+ExecStart=/opt/aurora/venv/bin/python -m uvicorn --factory aurora_api.app:app_factory --host ${AURORA_BIND} --port ${AURORA_PORT}
+Restart=on-failure
+RestartSec=4
+TimeoutStopSec=25
+
+# NoNewPrivileges is deliberately NOT set here: the service restarts itself
+# after a wireless update through the narrow sudoers rule deploy/install.sh
+# writes for `systemctl --no-block restart aurora-api.service`, and that rule
+# cannot work when the kernel forbids gaining privileges. The helper unit keeps
+# its own, stricter sandbox.
+PrivateTmp=yes
+# Deliberately `full`, not `strict`: `strict` makes the whole filesystem
+# read-only and then hands back specific paths as writable with
+# ReadWritePaths=, which is implemented as a private bind mount. A bind mount
+# does not include subdirectories mounted *later*, so a drive the helper mounts
+# at /mnt/aurora/drives/<name> after this service started never appeared inside
+# the API: the drive was mounted and the Vault still saw an empty folder it
+# could not write to. `full` leaves /mnt alone, and because the service's mount
+# namespace is a slave of the host's, mounts the helper creates are visible
+# here. The data directory is still protected by ProtectSystem= and owned by
+# the service user.
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=/var/lib/aurora
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=no
+SystemCallArchitectures=native
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

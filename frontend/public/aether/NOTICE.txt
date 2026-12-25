@@ -1,0 +1,30 @@
+Aether (also branded "Zero+") — customizable startpage
+=====================================================
+
+Source: aether-v1.0.5.zip, the browser extension build supplied by the owner
+(this repository's user). Aether is not third-party code: it is the owner's own
+product, which is why it ships inside Aurora.
+
+What is here: the web application only — index.html, static/js and static/css.
+It is copied verbatim, with no patches, so it can be replaced by a newer build
+by dropping the new files in this folder.
+
+What is not here: the extension shell (manifest.json, background.js,
+content-media.js, icons/). Those exist to run Aether as a browser new-tab
+override and serve no purpose inside Aurora. Aether detects its own extension
+context (`chrome.runtime.id`) and hides the now-playing widget when it is
+absent, so the page runs unchanged as a normal web page.
+
+How Aurora serves it: a static mount at /aether/ with a Content-Security-Policy
+of its own, framed by the Aether page in Aurora's shell
+(frontend/src/pages/Start.tsx). Aether also calls a small JSON API at the
+origin root (/settings/<device>, /crypto/*, /stocks/*, /fx/*); Aurora answers
+those paths with an empty JSON document so Aether falls back to its local
+state instead of receiving Aurora's HTML, and so its finance mini-apps stay
+empty rather than showing junk. See docs/DECISIONS.md.
+
+Aether talks to the internet when you use it: Google/Fontshare/cdnfonts web
+fonts, Unsplash wallpapers, Google favicons, Open-Meteo weather, and — only
+with keys you enter yourself — the OpenAI, Groq, Anthropic and Google
+generative-language APIs. It is the one part of Aurora that does this; the
+rest of the appliance makes no outbound request unless you configure one.

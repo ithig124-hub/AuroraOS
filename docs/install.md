@@ -1,0 +1,520 @@
+# Installation and administration
+
+Aurora is installed **alongside** the existing Armbian/Debian system. It does
+not reflash the board, replace the OS, change boot configuration, repartition
+or erase anything.
+
+## Fast path: one script
+
+This build ships a single setup script that installs the OS packages, uses the
+prebuilt frontend (building it only if `frontend/dist` is missing), runs the
+installer and waits for the API to answer:
+
+```bash
+sudo bash deploy/setup.sh
+```
+
+That is the whole setup. It installs `avahi-daemon`, sets the machine name to
+`homecloud` so the board answers at **http://homecloud.local:8788/**, and is
+safe to re-run: it never touches `/var/lib/aurora`.
+
+Open `http://homecloud.local:8788/` (or `http://<device-ip>:8788/`) when it
+finishes — there is **no login, no password and no setup code**. Choose a
+different name with `sudo AURORA_HOSTNAME=attic bash deploy/setup.sh`, or skip
+the rename with `AURORA_NO_HOSTNAME=1`. The chosen name is saved in
+`/etc/aurora/hostname`, so later plain `sudo bash deploy/setup.sh` runs keep
+`attic.local` instead of reverting to `homecloud`; pass `AURORA_HOSTNAME` again
+to change it.
+
+Because anyone who can reach port 8788 has full administrator access, keep
+Aurora on a trusted LAN and do not expose it to the internet. The manual steps
+below describe the same install in detail.
+
+Optional HTTPS afterwards: `sudo bash deploy/https.sh` puts nginx on port 443
+with a local certificate authority; `--revert` returns to plain HTTP on 8788.
+
+## Supported target
+
+- Orange Pi Zero 3, 2 GB RAM (or a similar arm64/armhf SBC).
+- Armbian/Debian with systemd and Python 3.11+.
+- A laptop, tablet or phone on the same LAN.
+
+Windows/macOS are supported for **development only**. Storage discovery there is
+real but mount actions are always reported as unavailable.
+
+## Prerequisites on the Pi
+
+```bash
+sudo apt update
+sudo apt install -y python3 python3-venv python3-pip util-linux \
+                    curl ca-certificates
+```
+
+Optional, for specific features:
+
+```bash
+sudo apt install -y smartmontools   # drive health, if the bridge exposes SMART
+```
+
+Node.js is only needed if you build the frontend **on the Pi**. Building on a
+laptop and copying `frontend/dist` is lighter for a 2 GB board.
+
+Check compatibility first (read-only, changes nothing):
+
+```bash
+bash scripts/diagnostics.sh | tee aurora-inventory.txt
+```
+
+Record the OS release, architecture, memory, `lsblk` output, filesystem
+support and sensors in `aurora-inventory.txt`. If `lsblk` is missing, install
+`util-linux` first.
+
+## Build the frontend
+
+On a development machine:
+
+```bash
+cd frontend
+npm install
+npm run build
+```
+
+The build output is `frontend/dist`. The installer refuses to run without it.
+
+## Install
+
+From the repository root on the Pi:
+
+```bash
+sudo deploy/install.sh
+```
+
+The script:
+
+1. Creates the system user `aurora` (no login shell).
+2. Installs code to `/opt/aurora`, data directories under `/var/lib/aurora`,
+   and the helper to `/usr/lib/aurora`.
+3. Creates a venv and installs `backend/requirements.txt`.
+4. Installs `aurora-helper.service` and `aurora-api.service`.
+5. Runs the helper's dry-run self-test.
+6. Enables and **restarts** both the helper and the API, then waits for
+   `/api/health`. Restarting matters on an update: `enable --now` leaves an
+   already-running service on its old code, and the helper would keep the mount
+   namespace it started with.
+
+It never touches block devices. If any step fails, nothing is started.
+
+### Directory layout after install
+
+| Path | Purpose | Owner |
+| --- | --- | --- |
+| `/opt/aurora` | application code, venv, static frontend | root |
+| `/var/lib/aurora` | SQLite DB, library, backups, wallpapers, logs | `aurora` |
+| `/mnt/aurora/drives` | mount root: one folder per mounted drive | `aurora` |
+| `/usr/lib/aurora` | privileged helper | root |
+| `/run/aurora/helper.sock` | helper socket | root:`aurora`, 0660 |
+
+## First run
+
+1. From a LAN browser, open `http://<device-ip>:8788/`. The dashboard opens
+   immediately; there is no account to create.
+2. Open **Storage** and review discovered devices. Approve only drives you
+   trust; nothing is mounted automatically. See
+   [Storage and drives](#storage-and-drives) below for what approval does.
+3. Open **Settings → Backups** and choose a destination. Same-disk backups are
+   not disaster protection; attach an external volume for a second copy.
+
+Because there is no login, treat the network as the security boundary: see
+[security.md](security.md).
+
+## Storage and drives
+
+Aurora treats a drive as a thing with an identity, not as `/dev/sdX`. Device
+names change when a stick is replugged; the filesystem UUID, the partition UUID
+or the disk serial does not. Everything else follows from that.
+
+### Where a drive appears
+
+| Path | What it is |
+| --- | --- |
+| `/mnt/aurora/drives` | the mount root — the only place Aurora mounts a drive |
+| `/mnt/aurora/drives/CHILLDRIVE` | one folder per mounted drive, named after the drive |
+| `/var/lib/aurora` | Aurora's own data, kept apart from your files |
+
+The folder is a mount point, not storage. While the drive is unmounted the
+folder is empty; when it is mounted, the drive's own contents appear inside it.
+The folder name comes from the drive's approved display name (its filesystem
+label by default). A drive with no label gets a short identity tag, and two
+connected drives with the same name get a suffix — the UUID remains the
+identity that is approved and re-checked before every mount, so the folder
+name is only a label.
+
+Both systemd units set `AURORA_MOUNT_ROOT=/mnt/aurora/drives`; they must agree,
+because the helper refuses a target outside the same root the API uses. If the
+variable is unset (running from a checkout), the root is `<data>/mnt` instead.
+
+### What approval means
+
+A drive starts as **detected** and nothing happens to it. Approving it stores
+its stable identity in SQLite along with:
+
+- the display name and role (general, media, projects, backups, archive);
+- read/write versus read-only — **read-only is the default**
+  (`storage.read_only_by_default`);
+- whether it may auto-mount. Auto-mount needs approval first, and applies only
+  to removable or hotplug hardware.
+
+| State | Meaning |
+| --- | --- |
+| `detected` | found, not approved — no mount is offered |
+| `unmounted` | approved and connected, waiting for a click |
+| `mounted` / `read-only` | mounted under the mount root, writable or not |
+| `mounted-external` | a desktop or an fstab entry mounted it elsewhere |
+| `unformatted`, `unsupported`, `system` | never mounted, with the reason shown |
+| `ambiguous` | no stable identity, so Aurora will not mount it |
+
+### Mounted, and still not writable
+
+A mount can succeed and still be useless, so the Storage page reports the
+result of a real read and a real write as the `aurora` service user, next to
+each mounted drive:
+
+| Shown | What it means | What to do |
+| --- | --- | --- |
+| `Aurora can read and write` | nothing to do | — |
+| `read-only for Aurora` | mounted read-only, so browsing works and saving does not | press **Allow writes** |
+| `Aurora cannot read this drive` | the mount point belongs to another user and excludes `aurora` | press **Fix write access** |
+
+Read-only is the cautious default for a new device, and a mounted drive keeps
+the flags it was mounted with. That is why **Allow writes** exists: it unmounts
+the drive (never forced) and mounts it again read/write, instead of changing a
+setting that the running mount would ignore.
+
+The third case is about ownership, not about Aurora's settings. exFAT, vfat and
+NTFS take their owner from mount options and Aurora passes `uid`/`gid` in both
+modes. ext4, xfs, btrfs and f2fs store ownership in the filesystem, so a drive
+formatted on a laptop arrives owned by that machine's first user (often uid
+1000). Aurora runs as its own service user and cannot write inside it — or, if
+the mode is restrictive, cannot even read it. **Fix write access** asks the
+helper to give the service user ownership of the drive's top folder; **All
+folders** does the same for every existing folder and file, stops after a
+documented number of entries and says when it stopped.
+
+What that repair does and does not do:
+
+* it changes the owner (and adds the owner's read/write bits) — it never changes
+  the file contents, never deletes anything, and never formats;
+* it never follows a symlink out of the drive, so a shortcut on a borrowed
+  drive cannot become a change to the host's files;
+* it only accepts an existing mount point inside `/mnt/aurora/drives`, and the
+owner is always the data directory's owner, never a uid the caller names;
+* if the drive is mounted read/write but the write still fails, the reason is
+  shown again rather than a success message.
+
+A drive you intend to move between a Windows machine and the Pi is happiest as
+exFAT, where this question does not come up at all.
+
+Aurora never formats, partitions, erases or repairs a device: there is no such
+operation in the helper, so there is no endpoint, button or setting for it.
+Mounts go through the privileged helper, which re-reads the UUID from the kernel
+before touching anything and refuses a target that is not empty. Unmounting is
+never forced, so a busy volume is reported instead of pulled out from under a
+running program.
+
+### Mounting a drive by hand (first test)
+
+Useful before approving anything, or when a drive misbehaves. Identify the
+device from the kernel, never from its position:
+
+```bash
+lsblk -o NAME,SIZE,FSTYPE,LABEL,UUID,MOUNTPOINTS,MODEL
+sudo blkid /dev/sda1        # confirm UUID and TYPE for the partition you mean
+sudo mkdir -p /mnt/aurora/drives/CHILLDRIVE
+sudo mount -o ro /dev/sda1 /mnt/aurora/drives/CHILLDRIVE
+findmnt /mnt/aurora/drives/CHILLDRIVE
+ls -lah /mnt/aurora/drives/CHILLDRIVE
+sudo umount /mnt/aurora/drives/CHILLDRIVE
+```
+
+Read-only (`ro`) for the first look, and unmounted again before you approve it
+in Aurora — a drive mounted by hand is exactly the `mounted-external` case, and
+Aurora will not take it over until it is released. If `umount` reports the
+drive is busy, find the user with `sudo fuser -vm /mnt/aurora/drives/CHILLDRIVE`
+and close it. Never run `mkfs`, `fdisk`, `parted` or a repair tool on a drive
+that holds data you want.
+
+### Auto-mount and boot
+
+Aurora does not write `/etc/fstab`. Approved drives marked **auto-mount** are
+mounted by the API at startup, in the background, using the same validated
+path as a manual mount, and only when `storage.auto_mount_approved` is on in
+Settings. That keeps one owner of the mount
+state: revoking approval actually stops the mount, which an fstab line would
+ignore, and a missing drive never delays boot because nothing waits on it.
+
+If you write your own fstab or systemd mount unit for a drive anyway, use
+`nofail` and a UUID, and expect Aurora to show the drive as
+`mounted-external`: it will not touch a mount it did not create unless you ask
+it to adopt the mount from the Storage page.
+
+## LAN exposure and firewall
+
+The systemd unit sets `AURORA_BIND=0.0.0.0` so other devices can reach Aurora.
+If you prefer loopback-only, edit `/etc/systemd/system/aurora-api.service`:
+
+```ini
+Environment="AURORA_BIND=127.0.0.1"
+```
+
+Then `sudo systemctl daemon-reload && sudo systemctl restart aurora-api`.
+
+Restrict the port to your LAN with nftables/ufw, for example:
+
+```bash
+sudo ufw allow from 192.168.1.0/24 to any port 8788 proto tcp
+sudo ufw deny 8788/tcp
+```
+
+Do **not** forward port 8788 from the internet. HTTP is unencrypted.
+
+## Web name (mDNS)
+
+`deploy/setup.sh` names the machine `homecloud`, so `http://homecloud.local:8788/`
+works from Windows, macOS, Linux and phones without editing a hosts file. To do
+it yourself, or to change the name later:
+
+```bash
+sudo apt install -y avahi-daemon        # mDNS responder
+sudo hostnamectl set-hostname homecloud # publishes homecloud.local
+```
+
+Re-running the setup is the tidier route, because it also updates `/etc/hosts`
+and remembers the name:
+
+```bash
+sudo AURORA_HOSTNAME=attic bash deploy/setup.sh   # -> attic.local
+```
+
+If a device does not resolve `.local`, use the IP address or add a DNS entry on
+your router. The in-app **Settings → Account → Site name** is different: it
+renames the sidebar wordmark and browser tab, not the address.
+
+## HTTPS
+
+The one-command option installs nginx, creates a local certificate authority in
+`/etc/aurora/tls`, issues a certificate for the `.local` name and the LAN IP,
+puts nginx in front on port 443, and pins the API to `127.0.0.1:8788` with
+`AURORA_HTTPS=1`:
+
+```bash
+sudo bash deploy/https.sh              # https://<hostname>.local/
+sudo bash deploy/https.sh homecloud    # choose the name explicitly
+sudo bash deploy/https.sh --revert     # back to plain HTTP on 8788
+```
+
+The CA certificate is printed at the end; install it as a trusted root on each
+device to avoid the browser warning. Devices that do not trust it still work
+with a click-through warning. The certificate lasts 825 days; re-running the
+script reissues it while keeping the same CA.
+
+To wire it by hand instead, use the nginx template in `deploy/nginx-aurora.conf`:
+
+1. Obtain a certificate for a local name (for example via your router's DNS or
+   a private CA). Public ACME certificates need a public name.
+2. Copy the template to `/etc/nginx/sites-available/aurora` and edit the
+   hostname and certificate paths.
+3. Enable it, test, and reload: `sudo nginx -t && sudo systemctl reload nginx`.
+4. Change the API bind to `127.0.0.1` so only nginx can reach it.
+5. Set `AURORA_HTTPS=1` in the API unit, then `daemon-reload` and restart so
+   Aurora reports HTTPS in the interface.
+
+Aurora does not manage certificates or DNS. `aurora.local` requires mDNS
+(Avahi); an IP address always works as a fallback.
+
+## Configuration
+
+Environment variables (systemd unit or shell):
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `AURORA_DATA_DIR` | `./var` | Data root: DB, library, backups, logs |
+| `AURORA_DB` | `<data>/aurora.db` | SQLite path |
+| `AURORA_LIBRARY_DIR` | `<data>/library` | Vault library root |
+| `AURORA_BACKUP_DIR` | `<data>/backups` | Local backup destination |
+| `AURORA_MOUNT_ROOT` | `/mnt/aurora/drives` (units); `<data>/mnt` when unset | Aurora-managed mount points |
+| `AURORA_BIND` | `127.0.0.1` | Listen address |
+| `AURORA_PORT` | `8788` | Listen port |
+| `AURORA_HTTPS` | off | Report HTTPS in the UI; set only behind TLS |
+| `AURORA_MAX_UPLOAD` | 20 GiB | Per-file upload ceiling |
+| `AURORA_METRICS_INTERVAL` | 5 s | Sampler interval (minimum 2) |
+| `AURORA_HELPER` | `/usr/lib/aurora/aurora-helper` | Helper path |
+| `AURORA_HELPER_ENABLED` | off | Must be on for mount actions |
+| `AURORA_HELPER_SOCKET` | `/run/aurora/helper.sock` | Unix socket |
+| `AURORA_DEMO` | off | Labelled demo volumes only; never production |
+
+In-app settings store non-secret values in SQLite (site name, retention
+guidance, thresholds, privacy switches). No credentials are stored because
+this build has no login, and the config export contains no secrets.
+
+## Service management
+
+```bash
+sudo systemctl status aurora-api aurora-helper
+sudo systemctl restart aurora-api
+sudo journalctl -u aurora-api -n 80 --no-pager
+```
+
+The API unit is sandboxed: no new privileges, `ProtectSystem=full`, one writable
+path (`/var/lib/aurora`), read-only home. It is deliberately not `strict`:
+`strict` makes the whole filesystem read-only and hands paths back with
+`ReadWritePaths=`, which is a **bind mount**, and a bind does not include
+subdirectories mounted later. A drive the helper mounted after the API started
+would then be mounted in the kernel and an empty, unwritable folder in the
+Vault. `full` leaves `/mnt` alone and the service's namespace is a slave of the
+host's, so new mounts appear. `tests/test_helper_policy.py` pins this. The
+helper is root but capability-bounded and reachable only over the group-owned
+unix socket.
+
+The helper unit is the one place where mount-namespace sandboxing is left off,
+deliberately: `ProtectSystem=`, `ProtectHome=`, `PrivateTmp=`,
+`ProtectKernelTunables=` and `ProtectControlGroups=` each give a service its own
+mount namespace, and systemd attaches that namespace to the host as a slave, so
+mounts made inside it never propagate out. A drive the helper mounted that way
+would be mounted and invisible at the same time. Its boundary is the operation
+allowlist in `policy.py` instead. Do not add those directives back.
+
+## Updating
+
+Prototype updates are manual and reviewed. Aurora does not update the base OS
+or reboot automatically.
+
+Copy the new Aurora folder to the device (USB stick, `scp`, `sftp`) and run the
+updater **from that copy**, not from the old install:
+
+```bash
+cd /media/usbstick/aurora      # the folder you copied over
+./deploy/update.sh --check     # no root: what differs, and why it might not show
+sudo ./deploy/update.sh        # install, restart both services, verify
+```
+
+Copying the folder on its own changes nothing, and that is the usual reason an
+update looks like it did nothing: the services read `/opt/aurora` and
+`/usr/lib/aurora`, and only the installers write there. `--check` names the
+other two causes before anything is replaced:
+
+- the services started before the newest installed file, so the old process (and
+  for the helper, its old mount namespace) is still the one answering;
+- `frontend/dist` is older than `frontend/src`, so the interface would install
+  unchanged. Rebuild with `cd frontend && npm ci && npm run build`;
+- a systemd drop-in under `/etc/systemd/system/aurora-helper.service.d/` adds
+  `ProtectSystem=`, `ProtectHome=`, `PrivateTmp=`, `ProtectKernelTunables=` or
+  `ProtectControlGroups=`. The drop-in restores the private mount namespace the
+  shipped unit avoids, and the unit file itself still looks correct.
+
+`sudo ./deploy/update.sh` refuses to install with a stale frontend build or a
+sandboxing drop-in, checks that the backend still imports before restarting
+anything, then restarts the helper and the API. It ends by printing the helper's
+self-test (including whether its mount namespace is shared with the host) and
+each service's start time and PID, so what is running is visible rather than
+assumed.
+
+It also prints the interface bundle it just installed. The same name is served
+at `/api/health`:
+
+```bash
+curl -s http://<device-ip>:8788/api/health     # {"status":"ok",...
+                                               #  "build":{"bundle":"index-....js",...}}
+```
+
+Compare `build.bundle` with `assets/` in the folder you copied. Different names
+mean the install did not land — usually because the copy was not installed at
+all, or because the services were never restarted. `install.sh` replaces
+`/opt/aurora/frontend/dist` wholesale for this reason: copying a `dist` into an
+existing `dist` nests it as `dist/dist` and leaves the old interface in place
+while every command still reports success.
+
+A git checkout can still use `sudo deploy/install.sh`, which installs the same
+files from the repository root and keeps an existing venv.
+
+If HTTPS was set up with `deploy/https.sh`, an update keeps it: that script's
+drop-in (`aurora-api.service.d/20-https.conf`) moves the API to `127.0.0.1` and
+is left alone, `deploy/update.sh` reloads nginx instead of dropping the proxy,
+and it prints the `https://` address rather than the plain-HTTP port. The same
+drop-in means the API itself is not reachable from another device, so check the
+site through nginx (`https://<device-ip>/`) after an update.
+
+When a browser on another device says it cannot connect over HTTPS, run the
+read-only check on the Pi instead of guessing:
+
+```bash
+bash deploy/https.sh --status
+```
+
+It reports whether the proxy drop-in, nginx, a listener on 443, the certificate's
+names and the firewall are all in order, then makes a real request to each of
+the device's own LAN addresses with the certificate validated. It needs no root
+and changes nothing. `https.sh` covers every IPv4 address of the device in the
+certificate and opens 443 in ufw/firewalld, so the remaining reason a laptop is
+refused is usually its own network (guest Wi-Fi isolation, router client
+isolation). The old `http://<device-ip>:8788/` address is handled: the API is
+loopback-only behind the proxy, and nginx keeps a listener on that address only
+to answer with a 301 to https, so a bookmark saved before HTTPS keeps working
+instead of failing with a refused connection.
+
+Before updating, export configuration from Settings → About → Export, and take
+a verified backup. Test the update on a non-critical install first. There is no
+automatic rollback; recovery is documented in [recovery.md](recovery.md).
+
+## Multiple devices and mDNS
+
+Aurora is designed for one administrator per instance. Multiple Aurora devices
+on one LAN are independent; use distinct hostnames and do not point two
+instances at the same data directory. mDNS is optional; install Avahi from the
+App Garden if you want `http://aurora.local:8788`.
+
+## Optional integrations
+
+Samba, SSH, Syncthing, Jellyfin, Cockpit, Avahi, Fail2ban and smartmontools are
+in the curated App Garden. Each lists its package, unit, resource guidance and
+security note. Installation is explicit and audited. Aurora never creates a
+share or enables SSH automatically. Disable the integration with the same App
+Garden action; data in the Vault is untouched.
+
+## Xander (optional assistant)
+
+Xander's briefing works with no configuration. The conversation needs an
+OpenAI-compatible model endpoint, named in the API service environment:
+
+```bash
+AURORA_XANDER_KEY=...                       # required for a hosted model only
+AURORA_XANDER_BASE_URL=https://api.z.ai/api/paas/v4   # default; any compatible endpoint works
+AURORA_XANDER_MODEL=glm-4-flash             # default
+```
+
+### A model on your own machine
+
+A loopback endpoint needs no key: point the base URL at a local OpenAI-compatible
+server and name the model you downloaded. Aurora omits the `Authorization`
+header entirely in that case.
+
+```bash
+AURORA_XANDER_BASE_URL=http://127.0.0.1:11434/v1   # Ollama (llama.cpp/LM Studio similar)
+AURORA_XANDER_MODEL=llama3.2:1b
+```
+
+Aurora only cares that the server answers `POST <base>/chat/completions` with an
+OpenAI-shaped reply, so the model is your choice. Note the hardware: an Orange
+Pi Zero 3 with 2 GB of RAM will run a 1B-parameter model at a few tokens per
+second at best, with the rest of the board's memory under pressure. A laptop on
+the same network is the better host — run the model there and point
+`AURORA_XANDER_BASE_URL` at that machine's LAN address (the key is then optional
+only for a loopback address, so a remote laptop needs `AURORA_XANDER_KEY` set to
+anything or a reverse proxy that authenticates).
+
+Put them in `/etc/systemd/system/aurora-api.service.d/xander.conf` as
+`Environment=` lines (mode 0600 if a key is in the file), then
+`systemctl daemon-reload && systemctl restart aurora-api`. The key is read from
+the environment only: it is never written to SQLite, returned by an API route,
+included in a configuration export or written to the log. Xander has no shell,
+no file access and no setting-changing route — it answers from a snapshot of
+Aurora's own state.

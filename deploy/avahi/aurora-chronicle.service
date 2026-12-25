@@ -1,0 +1,18 @@
+<?xml version="1.0" standalone='no'?>
+<!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+<!-- Makes Aurora and its Chronicle endpoint easy to find on the home LAN.
+     Installed into /etc/avahi/services by deploy/install.sh on the Pi. -->
+<service-group>
+  <name replace-wildcards="yes">Chronicle on %h</name>
+  <service>
+    <type>_chronicle._tcp</type>
+    <port>8788</port>
+    <txt-record>path=/api/chronicle/v1</txt-record>
+    <txt-record>version=v1</txt-record>
+  </service>
+  <service>
+    <type>_aurora._tcp</type>
+    <port>8788</port>
+    <txt-record>path=/</txt-record>
+  </service>
+</service-group>
