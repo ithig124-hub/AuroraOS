@@ -1,0 +1,41 @@
+name: sync-105-source
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Download and check the 1.0.5 release ZIP
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/aurora.zip "https://github.com/ithig124-hub/AuroraOS/releases/download/v1.0.5/ODYSSEY-AuroraOS-1.0.5.zip"
+          echo "85696417bfd9ab8a55cf07d59ac07ba7ca0bac3ee186aba93ad28e4f3ade6f03  /tmp/aurora.zip" | sha256sum -c -
+          rm -rf /tmp/aurora
+          mkdir -p /tmp/aurora
+          unzip -q /tmp/aurora.zip -d /tmp/aurora
+          test -f /tmp/aurora/aurora-1.0.5/VERSION
+          test "$(cat /tmp/aurora/aurora-1.0.5/VERSION)" = "1.0.5"
+          cp -a /tmp/aurora/aurora-1.0.5/. .
+      - name: Commit and push source to main
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git rm -q .github/workflows/sync-105.yml
+          git add -A
+          if git diff --cached --quiet; then
+            echo "nothing to commit"
+            exit 0
+          fi
+          git commit -m "AuroraOS ODYSSEY 1.0.5: preferred drives (CHILLDRIVE), Vault/Library switch into the drive, Chronicle uploads go to a chosen connected drive"
+          git push origin HEAD:main
