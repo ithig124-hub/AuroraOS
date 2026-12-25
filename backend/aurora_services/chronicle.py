@@ -26,8 +26,12 @@ from pathlib import Path
 from aurora_api import db
 from aurora_api.config import Settings
 
+from . import files as vault_files
+
 API_VERSION = "v1"
 SERVICE_NAME = "chronicle"
+# Uploads live in a folder named Chronicle at the top of the chosen drive.
+DRIVE_FOLDER = "Chronicle"
 CHUNK_LIMIT_BYTES = 4 * 1024 * 1024
 UPLOAD_TTL_SECONDS = 24 * 3600
 # A paired phone counts as connected while it called the API within this window.
@@ -107,11 +111,104 @@ def health(settings: Settings) -> dict:
     }
 
 
+def _connected_drives(settings: Settings) -> list:
+    """Connected drives that may receive uploads, preferred drive first."""
+    try:
+        return vault_files.drive_roots(settings)
+    except Exception:  # noqa: BLE001 - discovery trouble reads as "no drive right now"
+        return []
+
+
+def _drive_public(root) -> dict:
+    total = free = None
+    try:
+        usage = shutil.disk_usage(root.path)
+        total, free = usage.total, usage.free
+    except OSError:
+        pass
+    access = root.access or {}
+    return {
+        "id": root.id,
+        "label": root.name,
+        "preferred": bool(root.preferred),
+        "readOnly": bool(root.read_only),
+        "writable": not root.read_only and access.get("write") is not False,
+        "totalBytes": total,
+        "freeBytes": free,
+    }
+
+
+def list_drives(settings: Settings) -> dict:
+    """Connected drives the phone can upload to, preferred drive first."""
+    drives = [_drive_public(root) for root in _connected_drives(settings)]
+    preferred = next((item["id"] for item in drives if item["preferred"]), drives[0]["id"] if drives else None)
+    return {
+        "drives": drives,
+        "preferred": preferred,
+        "configuredNames": vault_files.preferred_drive_names(settings),
+    }
+
+
+def _pick_drive(settings: Settings, drive_id: str | None):
+    """The drive an upload goes to: the chosen one, or the preferred drive."""
+    drives = _connected_drives(settings)
+    wanted = (drive_id or "").strip()
+    if wanted:
+        for root in drives:
+            if root.id == wanted or root.id == f"vol:{wanted}":
+                return root
+        raise ChronicleError(
+            "drive_not_connected",
+            "That drive is not connected to Aurora. Plug it in or choose another connected drive.",
+            409,
+        )
+    if drives:
+        return drives[0]
+    raise ChronicleError(
+        "no_drive",
+        "No drive is connected to Aurora. Plug in a drive (for example CHILLDRIVE) and try again.",
+        409,
+    )
+
+
+def _resolve_drive(settings: Settings, drive_id: str, label: str = ""):
+    for root in _connected_drives(settings):
+        if root.id == drive_id:
+            return root
+    raise ChronicleError(
+        "drive_disconnected",
+        f"{label or 'The drive'} is not connected to Aurora. Plug it back in, then try again.",
+        409,
+    )
+
+
+def _require_writable(root) -> None:
+    access = root.access or {}
+    if root.read_only or access.get("write") is False:
+        reason = access.get("reason") or ""
+        raise ChronicleError(
+            "drive_read_only",
+            f"Aurora cannot write to {root.name}. {reason}".strip(),
+            403,
+        )
+
+
+def _inside_root(root, path: Path) -> bool:
+    try:
+        return str(path.resolve()).startswith(str(root.path.resolve()) + os.sep)
+    except OSError:
+        return False
+
+
 def capabilities(settings: Settings) -> dict:
     server_id, server_name = _identity(settings)
     ensure_dirs(settings)
+    drives = _connected_drives(settings)
+    # Report the space of the drive uploads land on; the data folder is only
+    # the fallback while no drive is connected.
+    target = drives[0].path if drives else settings.data_dir
     try:
-        usage = shutil.disk_usage(settings.data_dir)
+        usage = shutil.disk_usage(target)
         quota, used, free = usage.total, usage.used, usage.free
     except OSError:
         quota = used = free = None
@@ -119,12 +216,14 @@ def capabilities(settings: Settings) -> dict:
         "apiVersion": API_VERSION,
         "serverId": server_id,
         "serverName": server_name,
-        "features": ["upload", "chunks", "verify", "thumbnails", "folders", "albums", "tags", "trash"],
+        "features": ["upload", "chunks", "verify", "thumbnails", "folders", "albums", "tags", "trash", "drives"],
         "chunkLimitBytes": CHUNK_LIMIT_BYTES,
         "maxUploadBytes": settings.max_upload_bytes,
         "quotaBytes": quota,
         "usedBytes": used,
         "freeBytes": free,
+        "drives": [_drive_public(root) for root in drives],
+        "preferredDrive": _drive_public(drives[0]) if drives else None,
         "serverTime": _now_ms(),
     }
 
@@ -392,6 +491,8 @@ def _item_public(row) -> dict:
         "revision": row["revision"],
         "trashedAt": row["trashed_at"],
         "tags": tags,
+        "driveId": (row["drive_id"] if "drive_id" in row.keys() else "") or "",
+        "driveLabel": (row["drive_label"] if "drive_label" in row.keys() else "") or "",
     }
 
 
@@ -573,15 +674,17 @@ def empty_trash(settings: Settings, actor: str = "local") -> dict:
     removed = 0
     freed = 0
     with db.session(settings) as conn:
-        rows = conn.execute("SELECT id, type FROM chronicle_items WHERE trashed_at IS NOT NULL").fetchall()
+        rows = conn.execute("SELECT * FROM chronicle_items WHERE trashed_at IS NOT NULL").fetchall()
         for row in rows:
             if row["type"] == "file":
-                path = _files_dir(settings) / row["id"]
                 try:
+                    path = _item_path(settings, row)
                     if path.is_file():
                         freed += path.stat().st_size
                         path.unlink()
-                except OSError:
+                except (OSError, ChronicleError):
+                    # A drive that is not connected keeps its file; the item
+                    # still leaves Aurora's list.
                     pass
             try:
                 (_thumbs_dir(settings) / f"{row['id']}.jpg").unlink(missing_ok=True)
@@ -594,12 +697,25 @@ def empty_trash(settings: Settings, actor: str = "local") -> dict:
     return {"ok": True, "removed": removed, "freed": freed}
 
 
+def _item_path(settings: Settings, row) -> Path:
+    drive_id = (row["drive_id"] if "drive_id" in row.keys() else "") or ""
+    if drive_id:
+        label = (row["drive_label"] if "drive_label" in row.keys() else "") or ""
+        root = _resolve_drive(settings, drive_id, label)
+        rel = (row["drive_path"] if "drive_path" in row.keys() else "") or ""
+        target = root.path / rel
+        if not rel or not _inside_root(root, target):
+            raise ChronicleError("not_found", "The stored file is missing on Aurora.", 404)
+        return target
+    return _files_dir(settings) / row["id"]
+
+
 def item_file(settings: Settings, item_id: str) -> tuple[Path, dict]:
     with db.session(settings) as conn:
         row = _get_row(conn, item_id)
     if row["type"] != "file":
         raise ChronicleError("not_a_file", "Folders have no content to download.")
-    path = _files_dir(settings) / row["id"]
+    path = _item_path(settings, row)
     if not path.is_file():
         raise ChronicleError("not_found", "The stored file is missing on Aurora.", 404)
     return path, _item_public(row)
@@ -614,7 +730,7 @@ def thumbnail(settings: Settings, item_id: str) -> Path:
     cached = _thumbs_dir(settings) / f"{row['id']}.jpg"
     if cached.is_file() and cached.stat().st_size > 0:
         return cached
-    source = _files_dir(settings) / row["id"]
+    source = _item_path(settings, row)
     if not source.is_file():
         raise ChronicleError("thumbnail_unavailable", "The stored file is missing on Aurora.", 404)
     tmp = cached.with_suffix(".tmp")
@@ -647,6 +763,8 @@ def _session_public(row) -> dict:
         "expectedBytes": row["size_bytes"],
         "expiresAt": row["expires_at"],
         "itemId": row["item_id"],
+        "driveId": (row["drive_id"] if "drive_id" in row.keys() else "") or "",
+        "driveLabel": (row["drive_label"] if "drive_label" in row.keys() else "") or "",
     }
 
 
@@ -657,22 +775,45 @@ def _upload_row(conn, upload_id: str):
     return row
 
 
-def _part_path(settings: Settings, upload_id: str) -> Path:
-    return _uploads_dir(settings) / f"{upload_id}.part"
+def _part_path(settings: Settings, row) -> Path:
+    """Where the bytes of this session go: the chosen drive, or legacy local."""
+    drive_id = (row["drive_id"] if "drive_id" in row.keys() else "") or ""
+    if drive_id:
+        label = (row["drive_label"] if "drive_label" in row.keys() else "") or ""
+        root = _resolve_drive(settings, drive_id, label)
+        rel = (row["drive_path"] if "drive_path" in row.keys() else "") or ""
+        target = root.path / rel
+        if not rel or not _inside_root(root, target):
+            raise ChronicleError("not_found", "That upload file is missing on the drive.", 404)
+        return target
+    return _uploads_dir(settings) / f"{row['id']}.part"
 
 
 def _purge_expired(settings: Settings) -> None:
     now = _now_ms()
     with db.session(settings) as conn:
         rows = conn.execute(
-            "SELECT id FROM chronicle_uploads WHERE state = 'open' AND expires_at < ?", (now,)
+            "SELECT * FROM chronicle_uploads WHERE state = 'open' AND expires_at < ?", (now,)
         ).fetchall()
         for row in rows:
             conn.execute("DELETE FROM chronicle_uploads WHERE id = ?", (row["id"],))
             try:
-                _part_path(settings, row["id"]).unlink(missing_ok=True)
-            except OSError:
+                _part_path(settings, row).unlink(missing_ok=True)
+            except (OSError, ChronicleError):
                 pass
+
+
+def _unique_target(folder: Path, name: str) -> Path:
+    """The file name on the drive, keeping the owner's name when it is free."""
+    candidate = folder / name
+    if not candidate.exists():
+        return candidate
+    stem, suffix = Path(name).stem, Path(name).suffix
+    for index in range(2, 10000):
+        candidate = folder / f"{stem} ({index}){suffix}"
+        if not candidate.exists():
+            return candidate
+    return folder / f"{uuid.uuid4().hex[:8]}-{name}"
 
 
 def start_upload(settings: Settings, payload: dict, actor: str = "local") -> dict:
@@ -701,19 +842,34 @@ def start_upload(settings: Settings, payload: dict, actor: str = "local") -> dic
         if existing is not None:
             return _session_public(existing)
         parent_id = _require_parent(conn, payload.get("parentId"))
-        upload_id = "up-" + uuid.uuid4().hex[:16]
+    # Choose the connected drive first, then write inside it. An upload never
+    # falls back to another path: no drive means no upload.
+    root = _pick_drive(settings, payload.get("driveId"))
+    _require_writable(root)
+    upload_id = "up-" + uuid.uuid4().hex[:16]
+    drive_rel = f"{DRIVE_FOLDER}/.aurora-{upload_id}.part"
+    try:
+        (root.path / DRIVE_FOLDER).mkdir(exist_ok=True)
+        (root.path / drive_rel).write_bytes(b"")
+    except OSError as exc:
+        raise ChronicleError(
+            "drive_unwritable",
+            f"Aurora could not write to {root.name}: {exc.strerror or exc}.",
+            409,
+        ) from None
+    with db.session(settings) as conn:
         now = db.utcnow()
         expires = _now_ms() + UPLOAD_TTL_SECONDS * 1000
         conn.execute(
             "INSERT INTO chronicle_uploads(id, name, parent_id, size_bytes, mime_type, sha256, "
-            "idempotency_key, acknowledged_offset, state, item_id, actor, created_at, updated_at, expires_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "idempotency_key, acknowledged_offset, state, item_id, actor, created_at, updated_at, expires_at, "
+            "drive_id, drive_label, drive_path) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (upload_id, name, parent_id, size_bytes, mime_type, sha256, idem, 0, "open", None,
-             actor, now, now, expires),
+             actor, now, now, expires, root.id, root.name, drive_rel),
         )
-        _part_path(settings, upload_id).write_bytes(b"")
         row = _upload_row(conn, upload_id)
-    _audit(settings, actor, "chronicle.upload.start", upload_id, f"{name} ({size_bytes} bytes)")
+    _audit(settings, actor, "chronicle.upload.start", upload_id, f"{name} ({size_bytes} bytes) -> {root.name}")
     return _session_public(row)
 
 
@@ -739,7 +895,7 @@ def upload_chunk(settings: Settings, upload_id: str, offset: int, data: bytes) -
             raise ChronicleError("chunk_too_large", "Each chunk must be 4 MiB or smaller.", 413)
         if offset + len(data) > row["size_bytes"]:
             raise ChronicleError("too_large", "Chunks exceed the declared file size.", 413)
-        part = _part_path(settings, upload_id)
+        part = _part_path(settings, row)
         try:
             with part.open("ab") as handle:
                 handle.write(data)
@@ -781,10 +937,12 @@ def commit_upload(settings: Settings, upload_id: str, actor: str = "local") -> d
                 "verified": bool(item["verified"]),
                 "sizeBytes": item["size_bytes"],
                 "sha256": item["hash"],
+                "driveId": (item["drive_id"] if "drive_id" in item.keys() else "") or "",
+                "driveLabel": (item["drive_label"] if "drive_label" in item.keys() else "") or "",
             }
         if row["state"] != "open":
             raise ChronicleError("upload_closed", "This upload is no longer open.", 409)
-        part = _part_path(settings, upload_id)
+        part = _part_path(settings, row)
         if not part.is_file() or part.stat().st_size != row["size_bytes"]:
             actual = part.stat().st_size if part.is_file() else 0
             raise ChronicleError(
@@ -808,26 +966,54 @@ def commit_upload(settings: Settings, upload_id: str, actor: str = "local") -> d
                 409,
             )
         item_id = "itm-" + uuid.uuid4().hex[:16]
-        target = _files_dir(settings) / item_id
-        try:
-            os.replace(part, target)
-        except OSError as exc:
-            raise ChronicleError("write_failed", f"Aurora could not store the file: {exc}.", 500) from None
+        drive_id = (row["drive_id"] if "drive_id" in row.keys() else "") or ""
+        drive_label = (row["drive_label"] if "drive_label" in row.keys() else "") or ""
+        drive_rel = ""
+        if drive_id:
+            # The drive was chosen at start; confirm it is still connected and
+            # move the verified file into its Chronicle folder only.
+            root = _resolve_drive(settings, drive_id, drive_label)
+            folder = root.path / DRIVE_FOLDER
+            try:
+                folder.mkdir(exist_ok=True)
+                target = _unique_target(folder, row["name"])
+                os.replace(part, target)
+            except OSError as exc:
+                raise ChronicleError(
+                    "write_failed",
+                    f"Aurora could not store the file on {root.name}: {exc.strerror or exc}.",
+                    500,
+                ) from None
+            drive_rel = target.relative_to(root.path).as_posix()
+        else:
+            target = _files_dir(settings) / item_id
+            try:
+                os.replace(part, target)
+            except OSError as exc:
+                raise ChronicleError("write_failed", f"Aurora could not store the file: {exc}.", 500) from None
         stamp = db.utcnow()
         now = _now_ms()
         conn.execute(
             "INSERT INTO chronicle_items(id, parent_id, name, mime_type, type, size_bytes, timestamp, "
-            "hash, verified, revision, trashed_at, tags, actor, created_at, updated_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "hash, verified, revision, trashed_at, tags, actor, created_at, updated_at, "
+            "drive_id, drive_label, drive_path) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (item_id, row["parent_id"], row["name"], row["mime_type"], "file", row["size_bytes"],
-             now, digest, 1, 1, None, "[]", actor, stamp, stamp),
+             now, digest, 1, 1, None, "[]", actor, stamp, stamp, drive_id, drive_label, drive_rel),
         )
         conn.execute(
-            "UPDATE chronicle_uploads SET state = 'committed', item_id = ?, updated_at = ? WHERE id = ?",
-            (item_id, stamp, upload_id),
+            "UPDATE chronicle_uploads SET state = 'committed', item_id = ?, drive_path = ?, updated_at = ? WHERE id = ?",
+            (item_id, drive_rel or ((row["drive_path"] if "drive_path" in row.keys() else "") or ""), stamp, upload_id),
         )
-    _audit(settings, actor, "chronicle.upload.commit", item_id, f"{row['name']} sha256={digest[:16]}")
-    return {"itemId": item_id, "verified": True, "sizeBytes": row["size_bytes"], "sha256": digest}
+    _audit(settings, actor, "chronicle.upload.commit", item_id, f"{row['name']} sha256={digest[:16]} drive={drive_label or 'local'}")
+    return {
+        "itemId": item_id,
+        "verified": True,
+        "sizeBytes": row["size_bytes"],
+        "sha256": digest,
+        "driveId": drive_id,
+        "driveLabel": drive_label,
+    }
 
 
 # ---------- Albums ----------

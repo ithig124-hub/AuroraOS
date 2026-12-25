@@ -9,12 +9,29 @@ import {
   type ChroniclePairRequest,
   type ChronicleStatus,
 } from "../lib/chronicle";
-import { relative } from "../lib/format";
+import { bytes, relative } from "../lib/format";
+
+type ChronicleDrive = {
+  id: string;
+  label: string;
+  preferred: boolean;
+  readOnly: boolean;
+  writable: boolean;
+  totalBytes: number | null;
+  freeBytes: number | null;
+};
+
+type ChronicleDrives = {
+  drives: ChronicleDrive[];
+  preferred: string | null;
+  configuredNames: string[];
+};
 
 /** Chronicle: auto-discovery state for the phone companion. */
 export function Chronicle() {
   const { data, error, loading, reload, setData } = useChronicleStatus(4000);
   const [pairRequest, setPairRequest] = useState<ChroniclePairRequest | null>(null);
+  const [drives, setDrives] = useState<ChronicleDrives | null>(null);
   const [busy, setBusy] = useState("");
   const [actionError, setActionError] = useState("");
   const [copied, setCopied] = useState("");
@@ -30,11 +47,26 @@ export function Chronicle() {
     }
   }, []);
 
+  // Connected drives change when a USB stick is plugged in or removed.
+  const loadDrives = useCallback(async () => {
+    try {
+      setDrives(await chronicleRequest<ChronicleDrives>("/drives"));
+    } catch {
+      // The status card already reports connection problems.
+    }
+  }, []);
+
   useEffect(() => {
     void loadPairRequest();
     const timer = window.setInterval(() => void loadPairRequest(), 4000);
     return () => window.clearInterval(timer);
   }, [loadPairRequest]);
+
+  useEffect(() => {
+    void loadDrives();
+    const timer = window.setInterval(() => void loadDrives(), 8000);
+    return () => window.clearInterval(timer);
+  }, [loadDrives]);
 
   async function sendPairRequest() {
     setBusy("pair");
@@ -55,6 +87,7 @@ export function Chronicle() {
     try {
       const next = await chronicleRequest<ChronicleStatus>("/status/check", { method: "POST" });
       setData(next);
+      void loadDrives();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "Aurora could not check right now.");
     } finally {
@@ -260,6 +293,38 @@ export function Chronicle() {
           </p>
         </section>
       </div>
+
+      <section className="glass panel chron-card">
+        <div className="card-head">
+          <div>
+            <span className="label">Upload drive</span>
+            <h2>Where phone uploads go</h2>
+          </div>
+          <Icon name="drive" size={19} />
+        </div>
+        {drives && drives.drives.length ? (
+          <div className="chron-devices">
+            {drives.drives.map((drive) => (
+              <div key={drive.id} className={`chron-device ${drive.id === drives.preferred ? "online" : ""}`}>
+                <span className={`chron-device-dot ${drive.id === drives.preferred ? "on" : "off"}`} aria-hidden="true" />
+                <div className="grow">
+                  <strong>{drive.label || "Drive"}</strong>
+                  <span className="tiny faint">
+                    {typeof drive.freeBytes === "number" ? `${bytes(drive.freeBytes)} free` : "Space not reported"}
+                    {drive.readOnly || !drive.writable ? " · read-only" : ""}
+                  </span>
+                </div>
+                {drive.id === drives.preferred ? <Badge tone="ok">preferred</Badge> : null}
+              </div>
+            ))}
+          </div>
+        ) : (
+          <p className="tiny faint">No drive is connected to Aurora yet. Plug in a USB drive (CHILLDRIVE by default) and phone uploads go to that drive.</p>
+        )}
+        <p className="tiny faint chron-foot">
+          Preferred drive names from Settings: {drives?.configuredNames?.length ? drives.configuredNames.join(", ") : "none — first connected drive"}. In Chronicle on the phone, Settings → Upload drive lets you pick another connected drive. Aurora saves each upload in a Chronicle folder on the chosen drive and never writes it to another path.
+        </p>
+      </section>
 
       <Callout title="How auto-connect works">
         Aurora serves the Chronicle routes at <code className="mono">/api/chronicle/v1</code> and announces{" "}

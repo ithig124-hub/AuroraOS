@@ -7,12 +7,42 @@ import hashlib
 import io
 import time
 
+import pytest
 from PIL import Image
 
 from aurora_api import db as db_mod
 from aurora_api.config import load_settings
+from aurora_services import storage
 
 BASE = "/api/chronicle/v1"
+
+
+def _volume(settings, label: str, stable_id: str, *, mount_name: str | None = None,
+            read_only: bool = False) -> storage.Volume:
+    mount = settings.mount_root / (mount_name or label)
+    mount.mkdir(parents=True, exist_ok=True)
+    return storage.Volume(
+        stable_id=stable_id,
+        name="sd1",
+        device="/dev/sd1",
+        label=label,
+        fstype="vfat",
+        mountpoint=str(mount),
+        state="read-only" if read_only else "mounted",
+        read_only=read_only,
+        removable=True,
+        hotplug=True,
+        approved=True,
+    )
+
+
+@pytest.fixture(autouse=True)
+def connected_chilldrive(client, monkeypatch):
+    """Every upload test has a mounted CHILLDRIVE, the same way the Pi has."""
+    settings = load_settings()
+    volume = _volume(settings, "CHILLDRIVE", "fs:CHILL-0001")
+    monkeypatch.setattr(storage, "discover", lambda *args, **kwargs: [volume])
+    return {"mount": settings.mount_root / "CHILLDRIVE", "volume": volume, "id": "vol:fs:CHILL-0001"}
 
 
 def _png_bytes() -> bytes:
@@ -23,18 +53,18 @@ def _png_bytes() -> bytes:
 
 def _start_upload(client, name: str, data: bytes, *, parent_id: str | None = None,
                   mime: str = "application/octet-stream", idem: str = "idem-1",
-                  sha: str | None = None) -> dict:
-    response = client.post(
-        f"{BASE}/uploads",
-        json={
-            "name": name,
-            "parentId": parent_id,
-            "sizeBytes": len(data),
-            "mimeType": mime,
-            "sha256": sha or hashlib.sha256(data).hexdigest(),
-            "idempotencyKey": idem,
-        },
-    )
+                  sha: str | None = None, drive_id: str | None = None) -> dict:
+    body = {
+        "name": name,
+        "parentId": parent_id,
+        "sizeBytes": len(data),
+        "mimeType": mime,
+        "sha256": sha or hashlib.sha256(data).hexdigest(),
+        "idempotencyKey": idem,
+    }
+    if drive_id is not None:
+        body["driveId"] = drive_id
+    response = client.post(f"{BASE}/uploads", json=body)
     assert response.status_code == 200, response.text
     return response.json()
 
@@ -394,3 +424,140 @@ def test_pair_request_keeps_the_optional_pair_code(client, monkeypatch):
               "requestId": request["requestId"], "pairToken": request["pairToken"]},
     )
     assert accepted.status_code == 200, accepted.text
+
+
+def test_drives_lists_the_connected_drive_and_preferred_first(client, connected_chilldrive, monkeypatch):
+    body = client.get(f"{BASE}/drives").json()
+    assert body["preferred"] == connected_chilldrive["id"]
+    assert body["configuredNames"] == ["CHILLDRIVE"]
+    drive = body["drives"][0]
+    assert drive["id"] == connected_chilldrive["id"]
+    assert drive["label"] == "CHILLDRIVE"
+    assert drive["preferred"] is True and drive["writable"] is True
+    assert drive["freeBytes"] > 0 and drive["totalBytes"] > 0
+
+    settings = load_settings()
+    other = _volume(settings, "STUDIO", "fs:STUDIO-0002", mount_name="STUDIO")
+    chill = connected_chilldrive["volume"]
+    monkeypatch.setattr(storage, "discover", lambda *args, **kwargs: [other, chill])
+    listed = client.get(f"{BASE}/drives").json()
+    assert [item["label"] for item in listed["drives"]] == ["CHILLDRIVE", "STUDIO"]
+    assert listed["preferred"] == connected_chilldrive["id"]
+
+
+def test_upload_goes_to_the_chosen_drive(client, connected_chilldrive, monkeypatch):
+    settings = load_settings()
+    other = _volume(settings, "STUDIO", "fs:STUDIO-0002", mount_name="STUDIO")
+    chill = connected_chilldrive["volume"]
+    monkeypatch.setattr(storage, "discover", lambda *args, **kwargs: [other, chill])
+
+    data = b"chosen drive bytes " * 4
+    session = _start_upload(client, "trip.jpg", data, idem="idem-chosen", drive_id="vol:fs:STUDIO-0002")
+    assert session["driveId"] == "vol:fs:STUDIO-0002"
+    assert session["driveLabel"] == "STUDIO"
+    upload_id = session["uploadId"]
+    offset = 0
+    while offset < len(data):
+        part = data[offset:offset + 9]
+        response = client.put(
+            f"{BASE}/uploads/{upload_id}/chunk",
+            params={"offset": offset},
+            content=part,
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["driveLabel"] == "STUDIO"
+        offset += len(part)
+
+    commit = client.post(f"{BASE}/uploads/{upload_id}/commit")
+    assert commit.status_code == 200, commit.text
+    result = commit.json()
+    assert result["verified"] is True
+    assert result["driveId"] == "vol:fs:STUDIO-0002"
+    assert result["driveLabel"] == "STUDIO"
+
+    # The file is on the chosen drive only, inside its Chronicle folder.
+    stored = settings.mount_root / "STUDIO" / "Chronicle" / "trip.jpg"
+    assert stored.read_bytes() == data
+    assert not (connected_chilldrive["mount"] / "Chronicle" / "trip.jpg").exists()
+    assert not (settings.data_dir / "chronicle" / "files" / result["itemId"]).exists()
+
+    item = client.get(f"{BASE}/items").json()["items"][0]
+    assert item["driveId"] == "vol:fs:STUDIO-0002"
+    assert item["driveLabel"] == "STUDIO"
+    content = client.get(f"{BASE}/items/{item['id']}/content")
+    assert content.status_code == 200 and content.content == data
+
+
+def test_upload_without_a_drive_id_uses_the_preferred_chilldrive(client, connected_chilldrive):
+    data = b"auto drive"
+    session = _start_upload(client, "auto.txt", data, idem="idem-auto")
+    assert session["driveId"] == connected_chilldrive["id"]
+    assert session["driveLabel"] == "CHILLDRIVE"
+    upload_id = session["uploadId"]
+    assert client.put(f"{BASE}/uploads/{upload_id}/chunk", params={"offset": 0}, content=data).status_code == 200
+    commit = client.post(f"{BASE}/uploads/{upload_id}/commit").json()
+    assert commit["driveLabel"] == "CHILLDRIVE"
+    stored = connected_chilldrive["mount"] / "Chronicle" / "auto.txt"
+    assert stored.read_bytes() == data
+
+    # The same name again keeps both files; nothing is overwritten.
+    again = _start_upload(client, "auto.txt", b"second", idem="idem-auto-2")
+    assert client.put(f"{BASE}/uploads/{again['uploadId']}/chunk", params={"offset": 0}, content=b"second").status_code == 200
+    assert client.post(f"{BASE}/uploads/{again['uploadId']}/commit").status_code == 200
+    assert (connected_chilldrive["mount"] / "Chronicle" / "auto (2).txt").read_bytes() == b"second"
+    assert stored.read_bytes() == data
+
+
+def test_upload_without_a_connected_drive_is_refused(client, monkeypatch):
+    monkeypatch.setattr(storage, "discover", lambda *args, **kwargs: [])
+    data = b"nowhere to go"
+    response = client.post(
+        f"{BASE}/uploads",
+        json={
+            "name": "orphan.txt",
+            "sizeBytes": len(data),
+            "mimeType": "text/plain",
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "idempotencyKey": "idem-orphan",
+        },
+    )
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "no_drive"
+    uploads = load_settings().data_dir / "chronicle" / "uploads"
+    assert not (uploads.exists() and list(uploads.glob("*.part")))
+    assert client.get(f"{BASE}/drives").json()["drives"] == []
+
+
+def test_upload_to_a_missing_or_read_only_drive_is_refused(client, connected_chilldrive, monkeypatch):
+    data = b"bytes"
+    missing = client.post(
+        f"{BASE}/uploads",
+        json={"name": "x.txt", "sizeBytes": len(data), "mimeType": "text/plain",
+              "sha256": hashlib.sha256(data).hexdigest(), "idempotencyKey": "idem-missing",
+              "driveId": "vol:fs:GONE-0000"},
+    )
+    assert missing.status_code == 409
+    assert missing.json()["error"]["code"] == "drive_not_connected"
+
+    settings = load_settings()
+    locked = _volume(settings, "LOCKED", "fs:LOCK-0003", mount_name="LOCKED", read_only=True)
+    monkeypatch.setattr(storage, "discover", lambda *args, **kwargs: [locked])
+    refused = client.post(
+        f"{BASE}/uploads",
+        json={"name": "x.txt", "sizeBytes": len(data), "mimeType": "text/plain",
+              "sha256": hashlib.sha256(data).hexdigest(), "idempotencyKey": "idem-locked",
+              "driveId": "vol:fs:LOCK-0003"},
+    )
+    assert refused.status_code == 403
+    assert refused.json()["error"]["code"] == "drive_read_only"
+
+
+def test_drive_unplugged_mid_upload_stops_the_upload(client, connected_chilldrive, monkeypatch):
+    data = b"half sent"
+    session = _start_upload(client, "cut.txt", data, idem="idem-cut")
+    monkeypatch.setattr(storage, "discover", lambda *args, **kwargs: [])
+    response = client.put(
+        f"{BASE}/uploads/{session['uploadId']}/chunk", params={"offset": 0}, content=data[:4]
+    )
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "drive_disconnected"

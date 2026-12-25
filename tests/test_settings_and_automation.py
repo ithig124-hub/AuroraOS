@@ -31,6 +31,32 @@ def test_settings_validation_and_export_has_no_secrets(admin):
     assert "filesystems" in compatibility
 
 
+def test_preferred_drive_names_are_validated_and_saved(admin):
+    initial = admin.get("/api/v1/settings").json()["values"]["storage.preferred_drives"]
+    assert initial == ["CHILLDRIVE"]
+
+    saved = admin.patch(
+        "/api/v1/settings",
+        json={"values": {"storage.preferred_drives": ["CHILLDRIVE", " studio ssd "]}},
+    )
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["values"]["storage.preferred_drives"] == ["CHILLDRIVE", "studio ssd"]
+
+    for bad in (
+        "CHILLDRIVE",
+        [""],
+        ["x" * 33],
+        [f"DRIVE{i}" for i in range(9)],
+        ["chilldrive", "CHILLDRIVE"],
+    ):
+        refused = admin.patch("/api/v1/settings", json={"values": {"storage.preferred_drives": bad}})
+        assert refused.status_code == 400, bad
+        assert refused.json()["error"]["code"] == "invalid_value"
+    assert admin.get("/api/v1/settings").json()["values"]["storage.preferred_drives"] == [
+        "CHILLDRIVE", "studio ssd"
+    ]
+
+
 def test_sidebar_layout_is_validated_and_persisted(admin):
     initial = admin.get("/api/v1/nature").json()["preferences"]["dock"]
     assert len(initial) >= 3

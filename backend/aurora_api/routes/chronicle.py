@@ -59,6 +59,8 @@ class UploadStartRequest(BaseModel):
     mimeType: str = Field(default="application/octet-stream", max_length=120)
     sha256: str = Field(min_length=64, max_length=64)
     idempotencyKey: str = Field(min_length=1, max_length=120)
+    # Connected drive to upload to. Omitted means the preferred drive.
+    driveId: str | None = Field(default=None, max_length=200)
 
 
 class PatchItemRequest(BaseModel):
@@ -98,6 +100,12 @@ def health(request: Request) -> dict:
 @router.get("/capabilities")
 def capabilities(request: Request, current: dict = Depends(require_user)) -> dict:
     return chronicle.capabilities(request.app.state.settings)
+
+
+@router.get("/drives")
+def list_drives(request: Request, current: dict = Depends(require_user)) -> dict:
+    """Connected drives the phone can upload to, preferred drive first."""
+    return chronicle.list_drives(request.app.state.settings)
 
 
 @router.post("/devices/pair")

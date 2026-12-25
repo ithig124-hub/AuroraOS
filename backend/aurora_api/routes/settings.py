@@ -24,6 +24,15 @@ SCHEMA: dict[str, dict] = {
     "general.timezone_note": {"type": "str", "default": "", "max": 80},
     "storage.read_only_by_default": {"type": "bool", "default": True},
     "storage.auto_mount_approved": {"type": "bool", "default": False},
+    # Drive names Aurora should prefer, in order. The Vault, the Library and
+    # Chronicle uploads open the first connected drive with a matching label;
+    # CHILLDRIVE is the default so a USB stick with that name is used on plug-in.
+    "storage.preferred_drives": {
+        "type": "list",
+        "default": ["CHILLDRIVE"],
+        "max_items": 8,
+        "max_length": 32,
+    },
     "backups.retention": {"type": "int", "default": 7, "min": 1, "max": 90},
     "backups.default_destination": {"type": "str", "default": "local", "max": 120},
     "automation.webhooks_enabled": {"type": "bool", "default": False},
@@ -122,13 +131,24 @@ def _validate(key: str, value) -> object:
         if not isinstance(value, list):
             raise ApiError(400, "invalid_value", f"{key} must be a list.")
         choices = spec.get("choices") or []
+        max_length = spec.get("max_length", 64)
         items: list[str] = []
+        seen: set[str] = set()
         for entry in value:
-            text = str(entry)
+            text = str(entry).strip()
+            if not text:
+                raise ApiError(400, "invalid_value", f"{key} cannot contain an empty entry.")
             if choices and text not in choices:
                 raise ApiError(400, "invalid_value", f"'{text}' is not a {key} option.")
-            if text in items:
+            if len(text) > max_length:
+                raise ApiError(400, "invalid_value",
+                               f"{key} entries are limited to {max_length} characters.")
+            # Drive names compare without case: CHILLDRIVE and chilldrive match
+            # the same stick, so listing both would be a duplicate.
+            marker = text.casefold() if not choices else text
+            if marker in seen:
                 raise ApiError(400, "invalid_value", f"{key} lists '{text}' twice.")
+            seen.add(marker)
             items.append(text)
         if len(items) > spec.get("max_items", 10):
             raise ApiError(400, "invalid_value",

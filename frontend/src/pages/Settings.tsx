@@ -131,7 +131,7 @@ async function copyToClipboard(text: string): Promise<boolean> {
   }
 }
 
-type SettingValues = Record<string, string | number | boolean>;
+type SettingValues = Record<string, string | number | boolean | string[]>;
 
 type SettingsResponse = {
   values: SettingValues;
@@ -198,6 +198,7 @@ export function Settings({
   const [diagCopied, setDiagCopied] = useState("");
 
   const [values, setValues] = useState<SettingValues>({});
+  const [driveNames, setDriveNames] = useState("CHILLDRIVE");
   const [dirty, setDirty] = useState<Set<string>>(new Set());
   const [saving, setSaving] = useState(false);
   const [testingPush, setTestingPush] = useState(false);
@@ -237,13 +238,15 @@ export function Settings({
     if (settings.data) {
       setValues(settings.data.values);
       setDirty(new Set());
+      const preferred = settings.data.values["storage.preferred_drives"];
+      setDriveNames((Array.isArray(preferred) ? preferred.map(String) : ["CHILLDRIVE"]).join(", "));
     }
   }, [settings.data]);
 
   const runtime = settings.data?.runtime;
   const destinations = backups.data?.destinations ?? [];
 
-  function update(key: string, value: string | number | boolean) {
+  function update(key: string, value: string | number | boolean | string[]) {
     setValues((current) => ({ ...current, [key]: value }));
     setDirty((current) => new Set(current).add(key));
   }
@@ -605,6 +608,25 @@ export function Settings({
               <div className="setting-row">
                 <div className="info"><strong>Auto-mount approved devices</strong><span>Also needs “auto-mount” on the device itself. Aurora then mounts it at startup and when it is plugged back in — only the exact stable identity you approved.</span></div>
                 <Switch checked={Boolean(values["storage.auto_mount_approved"])} onChange={(value) => update("storage.auto_mount_approved", value)} label="Auto-mount approved" />
+              </div>
+              <div className="setting-row">
+                <div className="info">
+                  <strong>Drive names Aurora should use</strong>
+                  <span>Drive labels in order, separated by commas. The Vault, the Aurora Library and Chronicle uploads use the first connected drive with a matching name. Default: CHILLDRIVE.</span>
+                </div>
+                <input
+                  aria-label="Drive names Aurora should use"
+                  value={driveNames}
+                  maxLength={240}
+                  placeholder="CHILLDRIVE"
+                  onChange={(event) => {
+                    const text = event.target.value;
+                    setDriveNames(text);
+                    const names = text.split(/[,\n]/).map((item) => item.trim()).filter(Boolean);
+                    update("storage.preferred_drives", names);
+                  }}
+                  style={{ maxWidth: 260 }}
+                />
               </div>
               <div className="setting-row">
                 <div className="info"><strong>Plug-in drives only</strong><span>USB drives, SD/eMMC cards and other removable or hotplug devices, plus anything already mounted under /media. Internal disks are never listed — there is no setting that widens this.</span></div>

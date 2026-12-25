@@ -311,7 +311,8 @@ set, its code is still required (`codeRequired: true`).
 | POST | `/status/check` | Run a discovery and presence check now; returns the same shape |
 | GET | `/devices` | Paired devices with `online`, `lastSeenAt` and `lastIp` |
 | POST | `/devices/{id}/revoke` | Forget a paired device |
-| GET | `/capabilities` | Server ID/name, features, chunk limit (4 MiB), disk totals |
+| GET | `/capabilities` | Server ID/name, features, chunk limit (4 MiB), disk totals (of the preferred drive when one is connected) |
+| GET | `/drives` | Connected drives that can take uploads, preferred drive first: `{drives: [{id, label, preferred, readOnly, writable, totalBytes, freeBytes}], preferred, configuredNames}` |
 | GET | `/pair-request` | Open same-Wi-Fi pair request; creates one automatically when no phone is connected (no auth). Returns `pending`, `requestId`, `pairToken`, `state`, `reason`, `expiresAt`, `codeRequired`, `paired`, `connected` |
 | POST | `/pair-request` | Send a fresh pair request now |
 | POST | `/pair-request/decline` | Phone declines `{requestId}`; `pending` stays false for 45 seconds |
@@ -321,19 +322,29 @@ set, its code is still required (`codeRequired: true`).
 | GET | `/items/{id}/thumbnail` | JPEG thumbnail for an image item |
 | PATCH | `/items/{id}` | Rename, move or set tags; `revision` guards against stale writes |
 | POST | `/folders` | Create folder `{name, parentId}` |
-| POST | `/uploads` | Start a chunked upload `{name, parentId, sizeBytes, mimeType, sha256, idempotencyKey}` |
+| POST | `/uploads` | Start a chunked upload `{name, parentId, sizeBytes, mimeType, sha256, idempotencyKey, driveId?}`. `driveId` picks a connected drive (from `/drives`); omitted means the preferred drive. Returns `uploadId`, `acknowledgedOffset`, `expiresAt`, `driveId`, `driveLabel` |
 | PUT | `/uploads/{id}/chunk?offset=N` | Append raw bytes at the acknowledged offset (4 MiB max per chunk) |
 | GET | `/uploads/{id}` | Upload state and acknowledged offset (resume) |
-| POST | `/uploads/{id}/commit` | Re-hash the stored bytes and commit; `verified: true` only when the SHA-256 matches |
+| POST | `/uploads/{id}/commit` | Re-hash the stored bytes and commit; `verified: true` only when the SHA-256 matches. Returns `itemId`, `verified`, `sizeBytes`, `sha256`, `driveId`, `driveLabel` |
 | POST | `/trash` / `/restore` | Soft delete / restore one item `{itemId}` |
 | POST | `/trash/empty` | Delete Aurora's own copies of trashed items |
 | GET `/albums`, POST `/albums`, POST `/albums/{id}/items` | Album list, create `{name}`, add an existing item `{itemId, order}` |
 
-Uploads are written to `<data_dir>/chronicle/uploads/<id>.part` and only moved
-into `<data_dir>/chronicle/files/<item_id>` after the server's full SHA-256
-matches the digest the phone sent. The phone never sends a filesystem path.
-The server never deletes or edits the phone's originals, and it creates no
-public links. Errors use Aurora's usual `{"error": {"code", "message"}}`
+Uploads go to a connected drive only. At start, Aurora chooses the drive named
+by `driveId`, or the preferred drive when it is omitted (the first connected
+drive whose label matches `storage.preferred_drives`, `CHILLDRIVE` by default).
+It switches into that drive first: the part file is written to
+`<drive mount>/Chronicle/.aurora-<upload id>.part`, and after the full SHA-256
+matches the digest the phone sent, the file is moved to `<drive mount>/Chronicle/`
+under the phone's file name (a free name such as `photo (2).jpg` when it is taken).
+No upload is written to the Aurora data folder or to another drive. With no drive
+connected, `POST /uploads` is refused with `409 no_drive`; an unknown drive is
+`409 drive_not_connected`, a read-only or unwritable drive is `403 drive_read_only`,
+and a drive removed mid-upload is `409 drive_disconnected`. Items carry `driveId`
+and `driveLabel`; items uploaded before 1.0.5 keep their old location under
+`<data_dir>/chronicle/files/<item_id>` and stay readable. The phone never sends
+a filesystem path. The server never deletes or edits the phone's originals, and
+it creates no public links. Errors use Aurora's usual `{"error": {"code", "message"}}`
 shape; a checksum mismatch is `409 checksum_mismatch`, a wrong chunk offset is
 `409 offset_mismatch`, and an incomplete commit is `409 incomplete_upload`.
 
@@ -341,7 +352,7 @@ shape; a checksum mismatch is `409 checksum_mismatch`, a wrong chunk offset is
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/files/roots` | While a USB drive is detected: the connected plug-in drives only, each with capacity; the system library is not listed. With no drive: the library. `preferred` names the root the Vault opens on (the first connected drive, else `library`). While a drive is connected, Vault routes called with `root_id=library` act on the preferred drive |
+| GET | `/files/roots` | While a USB drive is detected: the connected plug-in drives only, each with capacity; the system library is not listed. With no drive: the library. `preferred` names the root the Vault opens on: the first drive whose label matches `storage.preferred_drives` (default `CHILLDRIVE`), else the first connected drive, else `library`. While a drive is connected, Vault routes called with `root_id=library` act on the preferred drive |
 | GET | `/files/list?root_id=&path=&page=&sort=&order=&q=` | Paginated listing; `q` filters the folder it is given |
 | GET | `/files/search?root_id=&path=&q=&limit=` | Recursive name search under a location, newest caps reported as `truncated` |
 | GET | `/files/content-search?root_id=&path=&q=&limit=` | Read inside text files and return the matching lines |

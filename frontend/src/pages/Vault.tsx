@@ -278,7 +278,7 @@ export function Vault() {
         <div>
           <p className="eyebrow">Live</p>
           <h1>Vault</h1>
-          <p>Your files. When a USB drive is plugged into the Pi, Aurora opens it here as the Vault.</p>
+          <p>Your files. When your chosen USB drive (CHILLDRIVE by default) is plugged into the Pi, Aurora opens it here as the Vault and the Aurora Library.</p>
         </div>
         <div className="page-actions">
           <button className="btn" onClick={() => setShowTrash((value) => !value)}>
@@ -311,6 +311,7 @@ export function Vault() {
                     <span style={{ fontSize: ".84rem", color: "inherit" }} className="truncate">{item.name}</span>
                     <span>{item.capacity ? `${bytes(item.capacity.free)} free` : item.note || item.kind}</span>
                   </span>
+                  {item.id === roots.data?.preferred ? <Badge tone="accent">default</Badge> : null}
                   {item.read_only ? <Icon name="lock" size={13} /> : null}
                 </button>
               ))}

@@ -197,6 +197,74 @@ def test_mounted_drive_is_available_in_the_vault(admin, monkeypatch):
     assert made.status_code == 200, made.text
 
 
+def test_chilldrive_is_used_automatically(admin, monkeypatch):
+    """A USB drive named CHILLDRIVE is the Vault and the Library on plug-in."""
+    settings = load_settings()
+    other_mount = settings.mount_root / "STUDIO"
+    chill_mount = settings.mount_root / "CHILLDRIVE"
+    other_mount.mkdir(parents=True, exist_ok=True)
+    chill_mount.mkdir(parents=True, exist_ok=True)
+    (chill_mount / "from-chill.txt").write_text("on chilldrive", encoding="utf-8")
+    other = storage.Volume(
+        stable_id="disk:TEST-0003", name="sdc1", device="/dev/sdc1", label="STUDIO",
+        fstype="ext4", mountpoint=str(other_mount), state="mounted", removable=True, approved=True,
+    )
+    chill = storage.Volume(
+        stable_id="disk:TEST-0004", name="sdd1", device="/dev/sdd1", label="CHILLDRIVE",
+        fstype="vfat", mountpoint=str(chill_mount), state="mounted", removable=True, approved=True,
+    )
+    monkeypatch.setattr(storage, "discover", lambda *args, **kwargs: [other, chill])
+
+    roots = admin.get("/api/v1/files/roots").json()
+    assert roots["preferred"] == "vol:disk:TEST-0004"
+    assert [item["id"] for item in roots["items"]] == ["vol:disk:TEST-0004", "vol:disk:TEST-0003"]
+    assert roots["items"][0]["name"] == "CHILLDRIVE"
+
+    # The old library location switches into CHILLDRIVE before it reads or writes.
+    listing = admin.get("/api/v1/files/list", params={"root_id": "library", "path": ""}).json()
+    assert listing["root"]["id"] == "vol:disk:TEST-0004"
+    assert "from-chill.txt" in {entry["name"] for entry in listing["entries"]}
+
+    written = upload(admin, "auto.txt", b"auto\n", root_id="library")
+    assert written.status_code == 200, written.text
+    assert (chill_mount / "auto.txt").read_bytes() == b"auto\n"
+    assert not (other_mount / "auto.txt").exists()
+    assert not (settings.library_root / "auto.txt").exists()
+
+
+def test_drive_names_setting_chooses_the_preferred_drive(admin, monkeypatch):
+    settings = load_settings()
+    studio_mount = settings.mount_root / "STUDIO"
+    chill_mount = settings.mount_root / "CHILLDRIVE"
+    studio_mount.mkdir(parents=True, exist_ok=True)
+    chill_mount.mkdir(parents=True, exist_ok=True)
+    studio = storage.Volume(
+        stable_id="disk:TEST-0005", name="sdc1", device="/dev/sdc1", label="STUDIO",
+        fstype="ext4", mountpoint=str(studio_mount), state="mounted", removable=True, approved=True,
+    )
+    chill = storage.Volume(
+        stable_id="disk:TEST-0006", name="sdd1", device="/dev/sdd1", label="CHILLDRIVE",
+        fstype="vfat", mountpoint=str(chill_mount), state="mounted", removable=True, approved=True,
+    )
+    monkeypatch.setattr(storage, "discover", lambda *args, **kwargs: [chill, studio])
+
+    saved = admin.patch("/api/v1/settings", json={"values": {"storage.preferred_drives": ["STUDIO", "CHILLDRIVE"]}})
+    assert saved.status_code == 200, saved.text
+    roots = admin.get("/api/v1/files/roots").json()
+    assert roots["preferred"] == "vol:disk:TEST-0005"
+    assert [item["name"] for item in roots["items"]] == ["STUDIO", "CHILLDRIVE"]
+
+    upload(admin, "to-studio.txt", b"studio", root_id="library")
+    assert (studio_mount / "to-studio.txt").read_bytes() == b"studio"
+    assert not (chill_mount / "to-studio.txt").exists()
+
+    # An empty list falls back to the first drive discovery reports.
+    cleared = admin.patch("/api/v1/settings", json={"values": {"storage.preferred_drives": []}})
+    assert cleared.status_code == 200
+    roots = admin.get("/api/v1/files/roots").json()
+    assert roots["preferred"] == "vol:disk:TEST-0006"
+
+
 def test_read_only_drive_is_listed_but_refuses_writes(admin, monkeypatch):
     fake_mount(load_settings(), monkeypatch, read_only=True)
 

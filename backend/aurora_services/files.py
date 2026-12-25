@@ -97,6 +97,60 @@ def _refuse_if_unwritable(root: Root) -> None:
         )
 
 
+def preferred_drive_names(settings: Settings) -> list[str]:
+    """Drive names from Settings, in the order Aurora should try them.
+
+    The default is CHILLDRIVE, so a USB stick with that label is used as soon
+    as it is plugged in. An owner can name other drives or drop the list to
+    empty, in which case the first connected drive is used.
+    """
+    with db.session(settings) as conn:
+        raw = db.get_setting(conn, "storage.preferred_drives", ["CHILLDRIVE"])
+    if not isinstance(raw, list):
+        raw = ["CHILLDRIVE"]
+    names: list[str] = []
+    for entry in raw:
+        text = str(entry).strip()
+        if text and text.casefold() not in {name.casefold() for name in names}:
+            names.append(text)
+    return names
+
+
+def _order_preferred(drives: list[Root], names: list[str]) -> list[Root]:
+    """Put drives whose name matches Settings first, in the configured order.
+
+    Other connected drives follow in discovery order, so every drive stays
+    selectable. The first drive is always marked preferred: it is what the
+    Vault opens on and what Chronicle uses when no drive id is sent.
+    """
+    folded = [name.casefold() for name in names]
+
+    def rank(root: Root) -> int:
+        label = (root.name or "").strip().casefold()
+        try:
+            return folded.index(label)
+        except ValueError:
+            return len(folded)
+
+    ordered = sorted(drives, key=rank)
+    if ordered:
+        ordered[0].preferred = True
+    return ordered
+
+
+def _drive_root_from_volume(settings: Settings, volume: storage.Volume) -> Root:
+    point = Path(volume.mountpoint or "")
+    return Root(
+        id=f"vol:{volume.stable_id}",
+        name=volume.display_name,
+        path=point,
+        kind="volume",
+        read_only=volume.read_only,
+        capacity_note=f"{volume.fstype} · {volume.device}",
+        access=volume.access or storage.probe_access(volume),
+    )
+
+
 def roots(settings: Settings) -> list[Root]:
     """Vault locations: connected USB drives first, then the local library.
 
@@ -131,22 +185,16 @@ taken over. The local library stays as a fallback when no drive is connected.
         )
         if not allowed:
             continue
-        drive_roots.append(
-            Root(
-                id=f"vol:{volume.stable_id}",
-                name=volume.display_name,
-                path=point,
-                kind="volume",
-                read_only=volume.read_only,
-                capacity_note=f"{volume.fstype} · {volume.device}",
-                access=volume.access or storage.probe_access(volume),
-            )
-        )
+        drive_roots.append(_drive_root_from_volume(settings, volume))
     drive_roots = [root for root in drive_roots if root.path.exists()]
-    if drive_roots:
-        drive_roots[0].preferred = True
+    drive_roots = _order_preferred(drive_roots, preferred_drive_names(settings))
     result = [*drive_roots, library]
     return [root for root in result if root.path.exists()]
+
+
+def drive_roots(settings: Settings) -> list[Root]:
+    """Connected drives only, preferred drive first, then the other drives."""
+    return [root for root in roots(settings) if root.kind == "volume"]
 
 
 def vault_roots(settings: Settings) -> list[Root]:

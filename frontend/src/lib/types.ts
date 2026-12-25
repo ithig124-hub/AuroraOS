@@ -165,6 +165,7 @@ export type Root = {
   note: string;
   capacity: { total: number; used: number; free: number } | null;
   access?: Partial<AccessInfo> | null;
+  preferred?: boolean;
 };
 
 export type FileEntry = {

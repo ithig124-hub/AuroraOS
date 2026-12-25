@@ -1,4 +1,4 @@
-# Chronicle v1 routes and auto-connect for AuroraOS (ODYSSEY 1.0.4)
+# Chronicle v1 routes and auto-connect for AuroraOS (ODYSSEY 1.0.5)
 
 This adds the server side of the Chronicle Android app, plus automatic discovery
 of Chronicle on the local network. It is additive: no existing AuroraOS table,
@@ -15,6 +15,9 @@ route or file behaviour is changed.
 | `backend/aurora_api/app.py` | changed | mounts the Chronicle router and starts the discovery loop |
 | `migrations/009_chronicle.sql` | new | additive tables for items, uploads, devices, albums; `last_ip` on devices |
 | `migrations/010_chronicle_pairing.sql` | new | additive table for short-lived same-Wi-Fi pair requests |
+| `migrations/011_chronicle_drives.sql` | new | additive `drive_id`, `drive_label`, `drive_path` columns so uploads live on a chosen connected drive |
+| `backend/aurora_services/files.py` | changed | preferred drive names from Settings (default `CHILLDRIVE`); `drive_roots()` helper |
+| `backend/aurora_api/routes/settings.py` | changed | `storage.preferred_drives` list setting (default `["CHILLDRIVE"]`) |
 | `deploy/avahi/aurora-chronicle.service` | new | advertises `_chronicle._tcp` and `_aurora._tcp` on the LAN |
 | `docs/api.md` | changed | Chronicle and status bar sections added |
 | `tests/test_chronicle.py` | new | pytest coverage for every route and failure case |
@@ -23,6 +26,30 @@ route or file behaviour is changed.
 
 The migration runs automatically at startup. `deploy/setup.sh` and
 `deploy/update.sh` install the Avahi service file when Avahi is present.
+
+## Uploads on a connected drive (ODYSSEY 1.0.5, Chronicle 1.3.0)
+
+- `GET /api/chronicle/v1/drives` lists the connected drives that can take
+  uploads, preferred drive first, with `id`, `label`, `preferred`, `readOnly`,
+  `writable`, `totalBytes`, `freeBytes`, plus `preferred` and `configuredNames`.
+- `POST /uploads` takes an optional `driveId` (from `/drives`). Omitted means
+  the preferred drive: the first connected drive whose label matches
+  `storage.preferred_drives` from Settings (default `CHILLDRIVE`), else the first
+  connected drive. With no drive connected the request is refused with
+  `409 no_drive`; an unknown drive is `409 drive_not_connected`; a
+  read-only or unwritable drive is `403 drive_read_only`; a drive removed during
+  the upload is `409 drive_disconnected`.
+- Aurora switches into the drive before any byte moves: the part file is written
+  to `<drive>/Chronicle/.aurora-<upload id>.part`, and commit moves the verified
+  file into `<drive>/Chronicle/<name>` (a free name such as `name (2).ext` when
+  taken). Nothing is written to the Aurora data folder for a drive upload.
+- Upload sessions, commit replies and items carry `driveId` and `driveLabel`, so
+  the phone shows which drive an upload went to. Items uploaded before 1.0.5
+  stay under `<data_dir>/chronicle/files/<item_id>` and remain readable.
+- In Settings, `storage.preferred_drives` is a validated list of up to 8 drive
+  names (32 characters each, case-insensitive, no duplicates). The Vault and
+  the Aurora Library open the first matching connected drive and mark it
+  preferred; other drives stay listed after it.
 
 ## Phone app note (Chronicle 1.2.0)
 
@@ -77,16 +104,17 @@ Base path: `/api/chronicle/v1`.
 | POST | `/devices/pair` | Pair a device. Body: `inviteCode` (manual flow) or `requestId` + `pairToken` (same-Wi-Fi request, no code typed); returns `deviceId`, `deviceToken`, `serverId`, `serverName`, `requestId` |
 | GET | `/devices` | Paired devices with `online`, `lastSeenAt`, `lastIp` |
 | POST | `/devices/{id}/revoke` | Forget a paired device |
-| GET | `/capabilities` | Server identity, features, `chunkLimitBytes` (4 MiB), disk totals |
+| GET | `/capabilities` | Server identity, features, `chunkLimitBytes` (4 MiB), disk totals, `drives`, `preferredDrive` |
+| GET | `/drives` | Connected drives that can take uploads, preferred drive first: `{drives, preferred, configuredNames}` |
 | GET | `/items?parentId=&cursor=&query=&filter=&limit=` | List items. `filter`: `image`, `video`, `folder`, `file`. Photo/video and search cover the archive; plain listing covers one folder. Returns `{items, nextCursor}` |
 | GET | `/items/{id}/content` | Original file bytes |
 | GET | `/items/{id}/thumbnail` | JPEG thumbnail for an image item (Pillow, 480 px box, cached) |
 | PATCH | `/items/{id}` | Rename, move or set tags. `revision` is optional; a stale one is `409 stale_revision` |
 | POST | `/folders` | Create folder `{name, parentId}` |
-| POST | `/uploads` | Start upload `{name, parentId, sizeBytes, mimeType, sha256, idempotencyKey}`. Same key returns the same session |
+| POST | `/uploads` | Start upload `{name, parentId, sizeBytes, mimeType, sha256, idempotencyKey, driveId?}`. Same key returns the same session. Returns `driveId`, `driveLabel` |
 | PUT | `/uploads/{id}/chunk?offset=N` | Append raw bytes at the acknowledged offset. 4 MiB max per chunk |
 | GET | `/uploads/{id}` | Upload state, acknowledged offset, expiry (24 h) |
-| POST | `/uploads/{id}/commit` | Re-read the part file, check size and SHA-256, store the item. Returns `{itemId, verified, sizeBytes, sha256}` |
+| POST | `/uploads/{id}/commit` | Re-read the part file, check size and SHA-256, store the item on its drive. Returns `{itemId, verified, sizeBytes, sha256, driveId, driveLabel}` |
 | POST | `/trash` | Soft-delete one item `{itemId}` |
 | POST | `/restore` | Restore one item `{itemId}` |
 | POST | `/trash/empty` | Delete Aurora's own copies of trashed items |
@@ -96,13 +124,18 @@ Base path: `/api/chronicle/v1`.
 
 ## Rules kept
 
+- **Uploads go to a connected drive only.** The chosen drive (or the preferred
+  drive from Settings, `CHILLDRIVE` by default) is resolved and made the upload
+  target before the first byte is written. With no drive connected Aurora refuses
+  the upload; it never falls back to the data folder or another drive.
 - **"Backed up" only after verification.** `commit` hashes the whole stored
   file. `verified` is `true` only when the SHA-256 matches what the phone sent.
   A mismatch is `409 checksum_mismatch`, and no item is created.
 - **Phone originals are never touched.** The phone only reads its files. Emptying
   Aurora's trash deletes Aurora's own stored copy only.
-- **No public links, no face recognition.** Files are stored under
-  `<data_dir>/chronicle/files/<item_id>` and only served through the item routes.
+- **No public links, no face recognition.** Uploaded files are stored under
+  `<drive mount>/Chronicle/<name>` (or `<data_dir>/chronicle/files/<item_id>`
+  for items from before 1.0.5) and only served through the item routes.
 - **No phone paths are trusted.** The app sends a name and an item parent ID, never
   a filesystem path.
 
