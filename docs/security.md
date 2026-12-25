@@ -75,15 +75,16 @@ Use this when testing a new board or drive:
 - [ ] Plug-in rule: internal disks that are not removable and not under a
       media root appear under `discovery.filtered`, not as volumes, and no
       setting widens that.
-- [ ] Connect a supported USB drive: it appears as `detected`, unmounted.
-- [ ] Drive the desktop already mounted under `/media`: listed as
-      `mounted-external`, and taking it over unmounts it there first (a busy
-      volume is refused, never force-unmounted) before mounting it under
-      Aurora's mount root.
+- [ ] Connect a supported USB drive: Aurora records its stable identity and
+      mounts it read/write under its mount root by itself (no approval step).
+- [ ] Drive the desktop already mounted under `/media`: listed as `mounted`
+      and used where it is. When Aurora cannot write to that mount, the
+      watcher releases it (a busy volume is refused, never force-unmounted)
+      and mounts it under Aurora's own mount root.
 - [ ] NTFS drive: mounts with `ntfs3` or `ntfs-3g` when the in-kernel `ntfs`
       driver is absent, instead of failing with an unknown-filesystem error.
-- [ ] Approve the exact drive, then mount manually; verify the mountpoint is
-      under Aurora's mount root and capacity matches the OS.
+- [ ] Mount the exact drive (by hand, or let the watcher do it); verify the
+      mountpoint is under Aurora's mount root and capacity matches the OS.
 - [ ] A drive that already contains data: it mounts, reports the capacity the
       OS reports, and its contents are listed in the Vault afterwards. Nothing
       is written into the mount point and nothing is deleted.

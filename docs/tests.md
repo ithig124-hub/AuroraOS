@@ -169,10 +169,11 @@ results. Those remain target-hardware acceptance work.
   disks their partitions belong to. Internal disks are reported as filtered,
   and a leftover `storage.discovery_scope = all` from an older build changes
   nothing — the setting is no longer offered at all.
-- A volume the system mounted under `/media` is listed `mounted-external` and
-  taking it over releases that mount first, then mounts under Aurora's root;
-  a mount outside the media roots, an unapproved device and an already managed
-  mount are each refused with their own code.
+- 1.0.7: a volume the system mounted is listed `mounted` (or `read-only`) and
+  counted in `mounted`; the Storage switch saves read-only without an approval
+  step; an unapproved plug-in drive mounts with no approval click; a
+  non plug-in device is still refused; a drive unmounted by hand is not
+  remounted by the watcher until it is unplugged or mounted again.
 - The helper releases only paths strictly inside its own mount root or the
   media roots: `/`, `/etc`, `/media` and `/var/lib/aurora` are refused.
 - NTFS resolves to `ntfs3`, `ntfs-3g` or the kernel driver as available, and an
@@ -340,9 +341,9 @@ Policy tests:
 - Discovery trusts the kernel's `/proc/self/mountinfo` when `lsblk`'s
   MOUNTPOINTS misses a mount (FUSE exFAT, an older lsblk): the drive is shown
   as `mounted`, counted in `mounted`, and a mount outside the root is shown as
-  `mounted-external`. An existing mount under the root is adopted by a mount
-  request, and an `already_mounted` reply from an older helper is adopted when
-  the mount is visible.
+  `mounted` (or `read-only`). An existing mount under the root is adopted by a
+  mount request, and an `already_mounted` reply from an older helper is adopted
+  when the mount is visible.
 - The installed `deploy/aurora-helper.service` and `deploy/aurora-api.service`
   contain none of the directives that put a service in its own mount namespace
   (`ProtectSystem=`, `ProtectHome=`, `PrivateTmp=`, `PrivateMounts=`,

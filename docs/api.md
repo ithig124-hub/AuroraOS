@@ -88,16 +88,16 @@ Fields that a sensor does not expose are `null` and listed in
 | --- | --- | --- |
 | GET | `/storage` | Volumes, totals, mount support, platform, policy, ignored-device report (`?fresh=1` bypasses the discovery cache) |
 | GET | `/storage/devices` | Discovery only |
-| GET | `/storage/policy` | Approved devices and auto-mount candidates |
-| POST | `/storage/devices/{stable_id}/approve` | Set approved, auto-mount, read-only, label, role |
-| POST | `/storage/volumes/{stable_id}/mount` | Validated mount; helper re-reads identity |
-| POST | `/storage/volumes/{stable_id}/adopt` | Release the system mount under `/media`, `/run/media` or `/mnt`, then mount under Aurora's mount root |
+| GET | `/storage/policy` | Stored device records and auto-mount candidates |
+| POST | `/storage/devices/{stable_id}/approve` | Kept for older clients; 1.0.7 has no approval step (read-only, label and role are still stored) |
+| POST | `/storage/volumes/{stable_id}/mount` | Validated mount; helper re-reads identity. No approval record is needed; a drive already mounted by the system is used where it is |
+| POST | `/storage/volumes/{stable_id}/adopt` | Internal recovery used by the watcher when a system mount is not usable: release it under `/media`, `/run/media` or `/mnt`, then mount under Aurora's mount root |
 | POST | `/storage/volumes/{stable_id}/unmount` | Graceful unmount; busy is refused |
 | POST | `/storage/volumes/{stable_id}/eject` | Only when supported and unmounted |
 | POST | `/storage/volumes/{stable_id}/access` | `{"read_only": false}` — change the mode, remounting the drive to match |
 | POST | `/storage/volumes/{stable_id}/grant-access` | `{"recursive": false}` — give the service user ownership of a mounted drive (ext4/xfs/btrfs/f2fs) |
 
-A detected plug-in drive (removable, hotplug, USB or SD transport) is approved read/write and mounted automatically by a background watcher, and a desktop mount under `/media`, `/run/media` or `/mnt` is taken over when Aurora cannot write to it. Internal disks and system devices are never auto-mounted. Manual approval body:
+A detected plug-in drive (removable, hotplug, USB or SD transport) is mounted read/write automatically by a background watcher, with no approval or take-over step; a mounted drive keeps its row in SQLite because the helper re-reads it before every mount. A drive the system already mounted is used where it is and listed as `mounted`. An ownership repair runs by itself when the service user cannot write to a mounted drive. `unmount` and `eject` tell the watcher to leave that drive alone until it is unplugged or mounted again. Internal disks and system devices are never mounted. The older policy body is still accepted:
 
 ```json
 { "approved": true, "auto_mount": true, "read_only": false, "label": "Studio SSD", "role": "media" }
@@ -129,18 +129,18 @@ ownership, and `grant-access` is the repair: the helper changes only the owner
 `"recursive": true` — and never follows a symlink out of the drive.
 
 `/storage` reports `scope` (always `media`: plug-in mass storage is the only
-rule there is) and each volume's `capabilities`. A volume the desktop already
-mounted under a media root is listed as `mounted-external` with
-`capabilities.adopt` when it can be taken over:
+rule there is) and each volume's `capabilities`. A volume the system already
+mounted is listed as `mounted` (or `read-only`) and counts in `mounted`;
+`mounted_external` counts how many of those are outside Aurora's mount root:
 
 ```json
 {
   "scope": "media",
-  "mounted": 0,
+  "mounted": 1,
   "mounted_external": 1,
   "volumes": [
-    { "display_name": "STICK", "state": "mounted-external", "mountpoint": "/media/pi/STICK",
-      "capabilities": { "mount": false, "unmount": true, "adopt": true, "eject": false } }
+    { "display_name": "STICK", "state": "mounted", "mountpoint": "/media/pi/STICK",
+      "capabilities": { "mount": false, "unmount": true, "adopt": false, "eject": true } }
   ]
 }
 ```

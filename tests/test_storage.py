@@ -17,6 +17,139 @@ def demo_settings():
     return settings
 
 
+# ---------------------------------------------------------------------------
+# 1.0.7: the Storage flow is simple (plug in, use; no approve or take over)
+# ---------------------------------------------------------------------------
+
+def test_an_unmounted_plug_in_drive_is_ready_to_mount_without_approval(admin, monkeypatch):
+    settings = demo_settings()
+    monkeypatch.setattr(storage.platform_info, "helper_available", lambda: True)
+    volume = storage.Volume(
+        stable_id="fs:SPARE", name="sdc1", device="/dev/sdc1", fstype="exfat", size=1,
+        removable=True, transport="usb", approved=False,
+    )
+    storage._derive_linux_state(volume, settings)
+    assert volume.state == "unmounted"
+    assert volume.capabilities["mount"] is True
+    assert volume.capabilities["adopt"] is False
+
+
+def test_an_unapproved_plug_in_drive_mounts_with_no_approval_click(admin, monkeypatch):
+    """1.0.7: plug in the stick and Aurora mounts it; no approve step exists."""
+    settings = dataclasses.replace(load_settings(), demo_mode=False)
+    ensure_directories(settings)
+    target = settings.mount_root / "CHILLDRIVE"
+    state = {"mountpoint": None}
+    calls: list[dict] = []
+
+    def fake_discover(*_args, **_kwargs):
+        with db.session(settings) as conn:
+            row = conn.execute(
+                "SELECT approved, auto_mount, read_only FROM volumes WHERE stable_id = ?",
+                ("fs:CHILL",),
+            ).fetchone()
+        return [storage.Volume(
+            stable_id="fs:CHILL", name="sda1", device="/dev/sda1", label="CHILLDRIVE",
+            fstype="exfat", size=1, removable=True, transport="usb",
+            approved=bool(row["approved"]) if row else False,
+            auto_mount=bool(row["auto_mount"]) if row else False,
+            read_only=bool(row["read_only"]) if row else False,
+            mountpoint=state["mountpoint"],
+        )]
+
+    def fake_helper(_settings, payload, timeout=20.0):
+        calls.append(payload)
+        if payload["action"] == "storage.mount":
+            assert payload["params"]["target"] == str(target)
+            assert payload["params"]["read_only"] is False
+            state["mountpoint"] = str(target)
+            return {"ok": True, "result": {"mounted": True}}
+        raise AssertionError(f"unexpected helper action {payload['action']}")
+
+    monkeypatch.setattr(storage, "discover", fake_discover)
+    monkeypatch.setattr(storage, "_helper_call", fake_helper)
+    monkeypatch.setattr(storage, "_sibling_names", lambda *_a, **_k: set())
+    monkeypatch.setattr(storage.platform_info, "probe_mount_support", lambda: (True, ""))
+    monkeypatch.setattr(
+        storage, "probe_access",
+        lambda volume, cache=True: {"checked": True, "read": True, "write": True, "reason": ""},
+    )
+
+    volume = storage.mount(settings, "fs:CHILL", "tester")
+    assert volume["mountpoint"] == str(target)
+    assert [call["action"] for call in calls] == ["storage.mount"]
+    with db.session(settings) as conn:
+        row = conn.execute(
+            "SELECT approved, auto_mount, read_only FROM volumes WHERE stable_id = ?", ("fs:CHILL",)
+        ).fetchone()
+    assert row["approved"] == 1 and row["auto_mount"] == 1 and row["read_only"] == 0
+
+
+def test_a_system_mounted_drive_counts_as_mounted_in_the_summary(admin, monkeypatch):
+    settings = demo_settings()
+    stick = storage.Volume(
+        stable_id="fs:STICK", name="sdb1", device="/dev/sdb1", label="STICK", fstype="exfat", size=100,
+        used=40, free=60, removable=True, transport="usb", mountpoint="/media/pi/STICK",
+        state="mounted", access={"checked": True, "read": True, "write": True, "reason": ""},
+    )
+    spare = storage.Volume(
+        stable_id="fs:SPARE", name="sdc1", device="/dev/sdc1", label="SPARE", fstype="exfat", size=50,
+        removable=True, transport="usb", state="unmounted",
+    )
+    monkeypatch.setattr(storage, "discover_with_access", lambda *a, **k: [stick, spare])
+    body = storage.summary(settings)
+    assert body["mounted"] == 1
+    assert body["mounted_external"] == 1
+
+
+def test_a_drive_unmounted_by_hand_is_not_remounted_by_the_watcher(admin, monkeypatch):
+    """Pressing Unmount must not be undone by the auto-mounter a few seconds later."""
+    settings = dataclasses.replace(load_settings(), demo_mode=False)
+    ensure_directories(settings)
+    state = {"present": True, "mountpoint": str(settings.mount_root / "STICK")}
+    calls: list[str] = []
+
+    def fake_discover(*_args, **_kwargs):
+        if not state["present"]:
+            return []
+        return [storage.Volume(
+            stable_id="fs:STICK", name="sdb1", device="/dev/sdb1", label="STICK", fstype="exfat",
+            size=1, removable=True, transport="usb", approved=True, auto_mount=True,
+            read_only=False, mountpoint=state["mountpoint"],
+        )]
+
+    def fake_helper(_settings, payload, timeout=20.0):
+        calls.append(payload["action"])
+        if payload["action"] == "storage.unmount":
+            state["mountpoint"] = None
+            return {"ok": True, "result": {"unmounted": True}}
+        raise AssertionError(f"unexpected helper action {payload['action']}")
+
+    def fake_mount(_settings, stable_id, actor):
+        calls.append("mount")
+        state["mountpoint"] = str(settings.mount_root / "STICK")
+        return {"mountpoint": state["mountpoint"]}
+
+    monkeypatch.setattr(storage, "discover", fake_discover)
+    monkeypatch.setattr(storage, "_helper_call", fake_helper)
+    monkeypatch.setattr(storage, "mount", fake_mount)
+    monkeypatch.setattr(storage.platform_info, "probe_mount_support", lambda: (True, ""))
+    monkeypatch.setattr(storage.platform_info, "helper_available", lambda: True)
+    monkeypatch.setattr(storage, "probe_access", lambda vol, cache=True: {"read": True, "write": True, "reason": ""})
+
+    storage.unmount(settings, "fs:STICK", "tester")
+    assert state["mountpoint"] is None
+    assert storage.AutoMounter(settings).run_once() == []
+    assert calls == ["storage.unmount"]
+
+    # Unplug it and plug it in again: the watcher mounts it by itself.
+    state["present"] = False
+    storage.AutoMounter(settings).run_once()
+    state["present"] = True
+    results = storage.AutoMounter(settings).run_once()
+    assert [row["outcome"] for row in results] == ["mounted"]
+
+
 def test_discovery_is_read_only_and_labels_demo_volumes(admin):
     settings = demo_settings()
     volumes = storage.discover(settings, fresh=True)
@@ -86,6 +219,7 @@ def test_validate_mount_rejects_unsafe_targets(admin, tmp_path):
         fstype="ext4",
         size=1000,
         approved=True,
+        removable=True,
         state="unmounted",
     )
     problems = storage.validate_mount(settings, volume, target)
@@ -96,8 +230,13 @@ def test_validate_mount_rejects_unsafe_targets(admin, tmp_path):
     problems = storage.validate_mount(settings, volume, outside)
     assert any("outside" in problem for problem in problems)
 
+    # 1.0.7 has no approval step: an unapproved plug-in drive is mountable.
     unapproved = dataclasses.replace(volume, approved=False)
-    assert any("not approved" in problem for problem in storage.validate_mount(settings, unapproved, target))
+    assert not any("approved" in problem for problem in storage.validate_mount(settings, unapproved, target))
+
+    # Internal disks and other non plug-in devices are still refused.
+    fixed = dataclasses.replace(volume, removable=False, hotplug=False, transport="sata")
+    assert any("not a plug-in drive" in problem for problem in storage.validate_mount(settings, fixed, target))
 
     unsupported = dataclasses.replace(volume, fstype="reiserfs")
     assert any("not supported" in problem for problem in storage.validate_mount(settings, unsupported, target))
@@ -277,12 +416,7 @@ def test_adopt_only_releases_mounts_under_a_media_root(admin, monkeypatch):
     assert exc.value.code == "not_managed"
 
 
-def test_adopt_requires_approval_and_a_current_mount(admin, monkeypatch):
-    settings = _patched_volume(monkeypatch, approved=False)
-    with pytest.raises(storage.StorageError) as exc:
-        storage.adopt(settings, "fs:STICK", "tester")
-    assert exc.value.code == "not_approved"
-
+def test_adopt_requires_a_current_mount(admin, monkeypatch):
     settings = _patched_volume(monkeypatch, mountpoint=None)
     with pytest.raises(storage.StorageError) as exc:
         storage.adopt(settings, "fs:STICK", "tester")
@@ -309,7 +443,7 @@ def test_adopt_releases_the_system_mount_before_mounting(admin, monkeypatch):
     def fake_discover(*_args, **_kwargs):
         return [storage.Volume(
             stable_id="fs:STICK", name="sdb1", device="/dev/sdb1", fstype="exfat", size=1,
-            approved=True, mountpoint=state["mountpoint"],
+            approved=True, removable=True, transport="usb", mountpoint=state["mountpoint"],
         )]
 
     def fake_helper(_settings, payload, timeout=20.0):
@@ -337,28 +471,36 @@ def test_adopt_releases_the_system_mount_before_mounting(admin, monkeypatch):
         assert storage.mounted_outside(path) is False
 
 
-def test_externally_mounted_volumes_are_listed_and_offer_takeover(admin, monkeypatch):
+def test_system_mounted_drives_are_used_where_they_are(admin, monkeypatch):
+    """1.0.7: a drive the system mounted shows as mounted, with no take-over step."""
     settings = demo_settings()
     monkeypatch.setattr(storage.platform_info, "helper_available", lambda: True)
     volume = storage.Volume(
         stable_id="fs:STICK", name="sdb1", device="/dev/sdb1", fstype="exfat", size=1,
-        approved=True, mountpoint="/media/pi/STICK", removable=True,
+        mountpoint="/media/pi/STICK", removable=True,
     )
     storage._derive_linux_state(volume, settings)
-    assert volume.state == "mounted-external"
-    assert volume.capabilities["adopt"] is True
+    assert volume.state == "mounted"
+    assert volume.capabilities["adopt"] is False
+    assert volume.capabilities["mount"] is False
     assert volume.capabilities["unmount"] is True
 
+    # No approval record is needed to list the drive as mounted and usable.
     unapproved = dataclasses.replace(volume, approved=False, capabilities={})
     storage._derive_linux_state(unapproved, settings)
+    assert unapproved.state == "mounted"
     assert unapproved.capabilities["adopt"] is False
-    assert "Approve" in unapproved.capabilities["reason"]
+
+    read_only = dataclasses.replace(volume, read_only=True, capabilities={})
+    storage._derive_linux_state(read_only, settings)
+    assert read_only.state == "read-only"
 
     elsewhere = dataclasses.replace(volume, mountpoint="/srv/data", capabilities={})
     storage._derive_linux_state(elsewhere, settings)
-    assert elsewhere.state == "mounted-external"
+    assert elsewhere.state == "mounted"
     assert elsewhere.capabilities["adopt"] is False
     assert not elsewhere.capabilities["unmount"]
+    assert "uses it where it is" in elsewhere.capabilities["reason"]
 
 
 
@@ -442,11 +584,15 @@ def test_a_mount_aurora_cannot_write_to_says_whose_it_is(admin, tmp_path):
         point.chmod(0o755)
 
 
-def test_access_cannot_be_changed_before_a_drive_is_approved(admin, monkeypatch):
-    settings = _patched_volume(monkeypatch, approved=False)
-    with pytest.raises(storage.StorageError) as exc:
-        storage.set_access(settings, "fs:STICK", read_only=False, actor="tester")
-    assert exc.value.code == "not_approved"
+def test_read_only_switch_is_saved_without_an_approval_step(admin, monkeypatch):
+    """1.0.7: the Storage switch is the only step; no approve click is needed."""
+    settings = _patched_volume(monkeypatch, approved=False, mountpoint=None)
+    storage.set_access(settings, "fs:STICK", read_only=True, actor="tester")
+    with db.session(settings) as conn:
+        row = conn.execute(
+            "SELECT approved, auto_mount, read_only FROM volumes WHERE stable_id = ?", ("fs:STICK",)
+        ).fetchone()
+    assert row["approved"] == 1 and row["auto_mount"] == 1 and row["read_only"] == 1
 
 
 def test_switching_to_read_write_remounts_the_drive(admin, monkeypatch):
@@ -465,7 +611,7 @@ def test_switching_to_read_write_remounts_the_drive(admin, monkeypatch):
         mounted = state["mountpoint"] is not None
         return [storage.Volume(
             stable_id="fs:STICK", name="sdb1", device="/dev/sdb1", fstype="exfat", size=1,
-            approved=True, mountpoint=state["mountpoint"],
+            approved=True, mountpoint=state["mountpoint"], removable=True, transport="usb",
             read_only=state["read_only"] if mounted else policy_read_only,
         )]
 
@@ -695,7 +841,8 @@ def test_discovery_shows_a_kernel_mount_outside_the_root_as_external(admin, monk
     stick = next(volume for volume in volumes if volume.name == "sda1")
     assert stick.mountpoint == "/media/pi/STICK"
     assert stick.read_only is True
-    assert stick.state == "mounted-external"
+    # 1.0.7 shows a system mount as mounted, not as a separate state.
+    assert stick.state == "read-only"
 
 
 def test_mount_adopts_a_drive_already_mounted_under_the_aurora_root(admin, monkeypatch):
@@ -748,6 +895,7 @@ def test_an_already_mounted_reply_is_adopted_when_the_mount_is_visible(admin, mo
         return [storage.Volume(
             stable_id="fs:CHILL", name="sda1", device="/dev/sda1", label="CHILLDRIVE",
             fstype="exfat", size=1, approved=True, mountpoint=state["mountpoint"],
+            removable=True, transport="usb",
         )]
 
     def fake_helper(_settings, payload, timeout=20.0):

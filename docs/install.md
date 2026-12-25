@@ -118,9 +118,9 @@ It never touches block devices. If any step fails, nothing is started.
 
 1. From a LAN browser, open `http://<device-ip>:8788/`. The dashboard opens
    immediately; there is no account to create.
-2. Open **Storage** and review discovered devices. Approve only drives you
-   trust; nothing is mounted automatically. See
-   [Storage and drives](#storage-and-drives) below for what approval does.
+2. Plug in a USB drive or SD card. Aurora finds it and mounts it by itself
+   under `/mnt/aurora/drives`; there is no approve step. Open **Storage** to
+   see it. See [Storage and drives](#storage-and-drives) below for details.
 3. Open **Settings → Backups** and choose a destination. Same-disk backups are
    not disaster protection; attach an external volume for a second copy.
 
@@ -153,33 +153,37 @@ Both systemd units set `AURORA_MOUNT_ROOT=/mnt/aurora/drives`; they must agree,
 because the helper refuses a target outside the same root the API uses. If the
 variable is unset (running from a checkout), the root is `<data>/mnt` instead.
 
-### What approval means
+### Plug in, and Aurora mounts it
 
-A drive starts as **detected** and nothing happens to it. Approving it stores
-its stable identity in SQLite along with:
-
-- the display name and role (general, media, projects, backups, archive);
-- read/write versus read-only — **read-only is the default**
-  (`storage.read_only_by_default`);
-- whether it may auto-mount. Auto-mount needs approval first, and applies only
-  to removable or hotplug hardware.
+1.0.7 has no approve step and no take-over step. When a plug-in drive (USB
+stick, SD/eMMC card) is connected, a background watcher records its stable
+identity in SQLite and mounts it read/write under `/mnt/aurora/drives` with
+the safe defaults: the drive's label as the folder name, ownership options so
+the `aurora` service user can write, and an ownership repair (`chown` of the
+drive's tree) when the filesystem stores ownership itself (ext4, xfs, btrfs,
+f2fs). A read-only choice made with the Storage switch is kept and applied to
+the next mount.
 
 | State | Meaning |
 | --- | --- |
-| `detected` | found, not approved — no mount is offered |
-| `unmounted` | approved and connected, waiting for a click |
-| `mounted` / `read-only` | mounted under the mount root, writable or not |
-| `mounted-external` | a desktop or an fstab entry mounted it elsewhere |
+| `unmounted` | connected and ready; Aurora mounts it by itself |
+| `mounted` / `read-only` | mounted under the mount root, or by the system elsewhere; writable or not |
+| `unformatted`, `unsupported`, `system` | never mounted, with the reason shown |
+| `ambiguous` | no stable identity, so Aurora will not mount it |
 
 A drive the kernel already has mounted under `/mnt/aurora/drives` is Aurora's own
 mount: it is listed as `mounted` (or `read-only`), and pressing Mount adopts it
-(rechecks identity and approval, tests read/write, records the mount and
-notifies) instead of refusing with "already mounted". Discovery reads
+(rechecks identity, tests read/write, records the mount and notifies) instead of
+refusing with "already mounted". A drive the system mounted elsewhere (for
+example a desktop mount under `/media`) is listed as `mounted` too, and the
+Vault, the Library and Chronicle use it where it is. Discovery reads
 `/proc/self/mountinfo` as well as `lsblk`, because a mount the kernel has can be
 missing from `lsblk` (for example a FUSE exFAT mount), and the API and the
 helper run in the same host mount namespace so they always agree.
-| `unformatted`, `unsupported`, `system` | never mounted, with the reason shown |
-| `ambiguous` | no stable identity, so Aurora will not mount it |
+
+The safety rules did not change: internal disks and the running system disk
+are never listed, mounted or changed by Aurora, and Aurora never formats,
+repartitions or erases storage.
 
 ### Mounted, and still not writable
 
@@ -190,23 +194,23 @@ each mounted drive:
 | Shown | What it means | What to do |
 | --- | --- | --- |
 | `Aurora can read and write` | nothing to do | — |
-| `read-only for Aurora` | mounted read-only, so browsing works and saving does not | press **Allow writes** |
-| `Aurora cannot read this drive` | the mount point belongs to another user and excludes `aurora` | press **Fix write access** |
+| `read-only for Aurora` | mounted read-only, so browsing works and saving does not | turn on the **Read/write** switch (Aurora unmounts the drive and mounts it again read/write) |
+| `Aurora cannot read this drive` | the mount point belongs to another user and excludes `aurora` | Aurora repairs ownership by itself; if it still cannot write, the reason stays visible on the card |
 
-Read-only is the cautious default for a new device, and a mounted drive keeps
-the flags it was mounted with. That is why **Allow writes** exists: it unmounts
-the drive (never forced) and mounts it again read/write, instead of changing a
-setting that the running mount would ignore.
+A new plug-in drive mounts read/write by default. A mounted drive keeps the
+flags it was mounted with, so the **Read/write** switch on the card unmounts
+the drive (never forced) and mounts it again with the new mode, instead of
+changing a setting that the running mount would ignore.
 
 The third case is about ownership, not about Aurora's settings. exFAT, vfat and
 NTFS take their owner from mount options and Aurora passes `uid`/`gid` in both
 modes. ext4, xfs, btrfs and f2fs store ownership in the filesystem, so a drive
 formatted on a laptop arrives owned by that machine's first user (often uid
 1000). Aurora runs as its own service user and cannot write inside it — or, if
-the mode is restrictive, cannot even read it. **Fix write access** asks the
-helper to give the service user ownership of the drive's top folder; **All
-folders** does the same for every existing folder and file, stops after a
-documented number of entries and says when it stopped.
+the mode is restrictive, cannot even read it. Aurora's background watcher asks
+the helper to give the service user ownership of the drive's folders and files
+by itself when a mounted drive is not writable, stops after a documented number
+of entries, and reports the result.
 
 What that repair does and does not do:
 
@@ -246,25 +250,25 @@ sudo umount /mnt/aurora/drives/CHILLDRIVE
 
 Read-only (`ro`) for the first look. Mounting by hand under `/mnt/aurora/drives`
 puts the drive inside Aurora's own mount root, so Aurora adopts the mount as
-its own; mounting it under `/media`, `/run/media` or anywhere else is the
-`mounted-external` case, and Aurora will not take it over until it is released. If `umount` reports the
+its own; mounting it under `/media`, `/run/media` or anywhere else also works:
+Aurora lists the drive as `mounted` and uses it where it is, and does not move
+it. If `umount` reports the
 drive is busy, find the user with `sudo fuser -vm /mnt/aurora/drives/CHILLDRIVE`
 and close it. Never run `mkfs`, `fdisk`, `parted` or a repair tool on a drive
 that holds data you want.
 
 ### Auto-mount and boot
 
-Aurora does not write `/etc/fstab`. Approved drives marked **auto-mount** are
-mounted by the API at startup, in the background, using the same validated
-path as a manual mount, and only when `storage.auto_mount_approved` is on in
-Settings. That keeps one owner of the mount
-state: revoking approval actually stops the mount, which an fstab line would
-ignore, and a missing drive never delays boot because nothing waits on it.
+Aurora does not write `/etc/fstab`. Every connected plug-in drive with a
+supported filesystem is mounted by the API watcher (every few seconds, and at
+startup) through the same validated path as a manual mount. That keeps one
+owner of the mount state, and a missing drive never delays boot because nothing
+waits on it. Unmounting a drive from the Storage page keeps it unmounted until
+it is unplugged and plugged in again, or you press Mount.
 
-If you write your own fstab or systemd mount unit for a drive anyway, use
-`nofail` and a UUID, and expect Aurora to show the drive as
-`mounted-external`: it will not touch a mount it did not create unless you ask
-it to adopt the mount from the Storage page.
+If you write your own fstab or systemd mount unit for a drive, use `nofail` and
+a UUID. Aurora lists the drive as `mounted` and uses it where it is; it does
+not unmount or move a mount it did not create from the Storage page.
 
 ## LAN exposure and firewall
 

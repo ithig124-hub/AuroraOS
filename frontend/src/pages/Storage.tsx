@@ -1,11 +1,11 @@
 import { useMemo, useState } from "react";
 import { Icon } from "../components/Icon";
-import { Badge, Bar, Callout, Empty, Modal, Ring, Switch, useToast } from "../components/ui";
+import { Badge, Bar, Callout, Empty, Ring, Switch, useToast } from "../components/ui";
 import { api, ApiError, qs } from "../lib/api";
-import { bytes, dateTime } from "../lib/format";
+import { bytes } from "../lib/format";
 import { useApi } from "../lib/hooks";
 import { DuplicatesPanel, GrowthPanel } from "../components/StorageExtras";
-import type { FileInventory, Root, StorageSummary, Volume } from "../lib/types";
+import type { FileInventory, Root, StorageSummary } from "../lib/types";
 
 type Overview = StorageSummary & {
   platform: {
@@ -29,14 +29,10 @@ type Overview = StorageSummary & {
   };
 };
 
-const ROLE_LABEL: Record<string, string> = {
-  general: "General", media: "Media", backups: "Backups", projects: "Projects", archive: "Archive",
-};
-
-function stateTone(state: string, approved: boolean): "ok" | "warn" | "danger" | "accent" | "neutral" {
+function stateTone(state: string): "ok" | "warn" | "danger" | "accent" | "neutral" {
   if (state === "mounted") return "ok";
+  if (state === "read-only") return "accent";
   if (state === "error") return "danger";
-  if (state === "unmounted" || state === "detected") return approved ? "accent" : "neutral";
   if (state === "busy" || state === "missing") return "warn";
   return "neutral";
 }
@@ -44,12 +40,9 @@ function stateTone(state: string, approved: boolean): "ok" | "warn" | "danger" |
 export function Storage() {
   const toast = useToast();
   const { data, error, loading, reload, setData } = useApi<Overview>("/storage", { poll: 10000 });
-  const [filter, setFilter] = useState<"all" | "external" | "mounted" | "approved">("all");
+  const [filter, setFilter] = useState<"all" | "external" | "mounted">("all");
   const [scanning, setScanning] = useState(false);
-  const [editing, setEditing] = useState<Volume | null>(null);
-  const [confirmEject, setConfirmEject] = useState<Volume | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
-  const [form, setForm] = useState({ label: "", role: "general", approved: true, auto_mount: true, read_only: false });
   const roots = useApi<{ items: Root[] }>("/files/roots");
   const [auditRoot, setAuditRoot] = useState("library");
   const [audit, setAudit] = useState<FileInventory | null>(null);
@@ -60,8 +53,7 @@ export function Storage() {
     const items = data?.volumes ?? [];
     switch (filter) {
       case "external": return items.filter((volume) => !volume.system);
-      case "mounted": return items.filter((volume) => volume.state === "mounted");
-      case "approved": return items.filter((volume) => volume.approved);
+      case "mounted": return items.filter((volume) => Boolean(volume.mountpoint));
       default: return items;
     }
   }, [data?.volumes, filter]);
@@ -79,17 +71,6 @@ export function Storage() {
     } finally {
       setAuditBusy(false);
     }
-  }
-
-  function openEdit(volume: Volume) {
-    setEditing(volume);
-    setForm({
-      label: volume.label_override,
-      role: volume.role || "general",
-      approved: volume.approved,
-      auto_mount: volume.auto_mount,
-      read_only: volume.read_only,
-    });
   }
 
   async function run(key: string, path: string, body: unknown | undefined, success: string) {
@@ -122,24 +103,6 @@ export function Storage() {
     }
   }
 
-  async function saveApproval() {
-    if (!editing) return;
-    setBusy("approve");
-    try {
-      await api(`/storage/devices/${encodeURIComponent(editing.stable_id)}/approve`, {
-        method: "POST",
-        body: { ...form, label: form.label.trim() },
-      });
-      toast("success", form.approved ? "Device policy saved" : "Approval removed", `${editing.display_name} · ${form.approved ? "approved" : "unapproved"}`);
-      setEditing(null);
-      void reload(true);
-    } catch (err) {
-      toast("error", "Policy not saved", err instanceof ApiError ? err.message : "Unexpected error.");
-    } finally {
-      setBusy(null);
-    }
-  }
-
   return (
     <div className="page">
       <div className="page-head">
@@ -147,9 +110,9 @@ export function Storage() {
           <p className="eyebrow">System</p>
           <h1>Storage</h1>
           <p>
-            Plug-in drives only: USB drives, SD/eMMC cards and other removable devices, plus anything already
-            mounted under /media. Nothing is mounted until you approve it, and an internal disk never appears
-            here at all. Aurora never formats, repartitions or erases storage.
+            Plug in a USB drive or SD card: Aurora finds it and mounts it by itself, with no approve or
+            take-over step. If the system already mounted the drive, Aurora uses it where it is. Internal
+            disks never appear here, and Aurora never formats, repartitions or erases storage.
           </p>
         </div>
         <div className="page-actions">
@@ -191,36 +154,28 @@ export function Storage() {
               </div>
             </div>
             <div className="glass panel">
-              <div className="card-head"><div className="label">Mounted</div><Badge tone={data.mounted ? "ok" : "neutral"}>{data.mounted} active</Badge></div>
+              <div className="card-head"><div className="label">Mounted</div><Badge tone={data.mounted ? "ok" : "neutral"}>{data.mounted} mounted</Badge></div>
               <div className="row" style={{ alignItems: "baseline", gap: 8 }}>
                 <b className="mono" style={{ fontSize: "1.9rem", fontWeight: 500 }}>{data.mounted}</b>
                 <span className="muted small">of {data.count} discovered</span>
               </div>
-              {data.mounted_external ? (
-                <>
-                  <div className="divider" />
-                  <span className="tiny faint">
-                    {data.mounted_external} more mounted by the system outside Aurora — take one over to bring it in.
-                  </span>
-                </>
-              ) : null}
               <div className="divider" />
               <div className="row wrap">
-                <Badge tone="accent">{data.approved} approved</Badge>
-                <Badge tone="warn">{Math.max(0, data.count - data.approved)} awaiting review</Badge>
                 {data.read_only ? (
                   <Badge tone="warn" dot title="Mounted, but Aurora cannot save files to them">
                     {data.read_only} read-only for Aurora
                   </Badge>
-                ) : null}
+                ) : (
+                  <span className="tiny faint">Plug in a drive and Aurora mounts it by itself.</span>
+                )}
               </div>
             </div>
             <div className="glass panel">
               <div className="card-head"><div className="label">Safety policy</div><Icon name="shield" size={16} /></div>
               <div className="stack" style={{ gap: 7, fontSize: ".82rem" }}>
                 <span className="row"><Icon name="ban" size={14} /> Formatting and repartitioning disabled</span>
-                <span className="row"><Icon name="lock" size={14} /> Unknown drives remain unmounted</span>
-                <span className="row"><Icon name="check" size={14} /> Manual mount by default</span>
+                <span className="row"><Icon name="lock" size={14} /> Internal disks are never touched</span>
+                <span className="row"><Icon name="check" size={14} /> Plug-in drives mount automatically</span>
               </div>
               <p className="tiny faint" style={{ marginTop: 10 }}>Supported: {data.policy.supported_filesystems.join(", ") || "none detected"}</p>
             </div>
@@ -234,7 +189,6 @@ export function Storage() {
                 ["all", `All (${data.volumes.length})`],
                 ["external", "External"],
                 ["mounted", "Mounted"],
-                ["approved", "Approved"],
               ] as const).map(([key, label]) => (
                 <button key={key} className={`chip ${filter === key ? "active" : ""}`} onClick={() => setFilter(key)}>{label}</button>
               ))}
@@ -248,7 +202,7 @@ export function Storage() {
             <div className="glass panel">
               <Empty icon="drive" title={data.count === 0 ? "No drives detected" : "Nothing matches this filter"}>
                 {data.count === 0
-                  ? "No plug-in drives are connected. Plug in a USB drive or SD card and rescan — nothing is mounted or written automatically. Internal disks are never listed."
+                  ? "No plug-in drives are connected. Plug in a USB drive or SD card and Aurora finds and mounts it by itself. Internal disks are never listed."
                   : "Choose another filter to see the other volumes."}
               </Empty>
             </div>
@@ -256,7 +210,10 @@ export function Storage() {
             <section className="grid grid-auto">
               {volumes.map((volume) => {
                 const actionKey = `mount:${volume.stable_id}`;
-                const mountable = data.mount_supported && volume.approved && !volume.system;
+                const accessKey = `access:${volume.stable_id}`;
+                const mounted = Boolean(volume.mountpoint);
+                const mountRoot = (data.mount_root || "").replace(/\/+$/, "");
+                const managed = mounted && (volume.mountpoint === mountRoot || (volume.mountpoint || "").startsWith(`${mountRoot}/`));
                 return (
                   <article className="glass device-card" data-state={volume.state} key={volume.stable_id}>
                     <div className="dev-head">
@@ -265,13 +222,13 @@ export function Storage() {
                         <strong>{volume.display_name}</strong>
                         <span>{volume.device || volume.stable_id}</span>
                         <div className="row wrap" style={{ gap: 5, marginTop: 4 }}>
-                          <Badge tone={stateTone(volume.state, volume.approved)} dot>{volume.state}</Badge>
-                          {volume.read_only ? <Badge>read-only</Badge> : null}
+                          <Badge tone={stateTone(mounted ? (volume.read_only ? "read-only" : "mounted") : volume.state)} dot>
+                            {mounted ? (volume.read_only ? "mounted · read-only" : "mounted") : volume.state}
+                          </Badge>
                           {volume.system ? <Badge tone="info">system</Badge> : null}
                           {volume.demo ? <Badge tone="warn">demo</Badge> : null}
                         </div>
                       </div>
-                      {volume.approved ? <Icon name="shieldCheck" size={17} /> : null}
                     </div>
 
                     <div className="cap">
@@ -286,8 +243,7 @@ export function Storage() {
                       <div><span>Filesystem</span><b>{volume.fstype || "unknown"}{volume.fsver ? ` ${volume.fsver}` : ""}</b></div>
                       <div><span>Transport</span><b>{volume.transport || "unknown"}</b></div>
                       <div><span>Model</span><b title={volume.model}>{volume.model || "unavailable"}</b></div>
-                      <div><span>Identity</span><b title={volume.identity_source}>{volume.identity_source || "path only"}</b></div>
-                      <div><span>Role</span><b>{ROLE_LABEL[volume.role] ?? volume.role}</b></div>
+                      <div><span>Free space</span><b>{volume.free === null ? "—" : bytes(volume.free)}</b></div>
                       <div><span>Mounted at</span><b title={volume.mountpoint ?? ""}>{volume.mountpoint ?? "not mounted"}</b></div>
                     </div>
 
@@ -301,9 +257,9 @@ export function Storage() {
                       </div>
                     ) : null}
 
-                    {volume.state === "mounted-external" ? (
+                    {mounted && !managed ? (
                       <Callout>
-                        {volume.capabilities?.reason ?? "Mounted by the system outside Aurora."}
+                        {volume.capabilities?.reason ?? "Mounted by the system. Aurora uses it where it is."}
                       </Callout>
                     ) : null}
 
@@ -330,86 +286,59 @@ export function Storage() {
                     ) : null}
 
                     <div className="dev-actions">
-                      {volume.capabilities?.adopt ? (
+                      {!mounted && volume.capabilities?.mount ? (
                         <button
                           className="btn btn-sm btn-primary"
                           disabled={busy === actionKey}
-                          title="Unmount it where the system put it, then mount it under Aurora's mount root"
-                          onClick={() => void run(actionKey, `/storage/volumes/${encodeURIComponent(volume.stable_id)}/adopt`, undefined, `${volume.display_name} is now managed by Aurora`)}
-                        >
-                          {busy === actionKey ? <Icon name="refresh" size={13} className="spin" /> : <Icon name="plug" size={13} />} Take over
-                        </button>
-                      ) : volume.state !== "mounted-external" ? (
-                        <button
-                          className="btn btn-sm btn-primary"
-                          disabled={!mountable || busy === actionKey}
-                          title={!volume.approved ? "Approve this device before mounting" : !data.mount_supported ? "Privileged helper unavailable" : ""}
+                          title="Mount this drive under Aurora's mount root"
                           onClick={() => void run(actionKey, `/storage/volumes/${encodeURIComponent(volume.stable_id)}/mount`, undefined, `${volume.display_name} mounted`)}
                         >
                           {busy === actionKey ? <Icon name="refresh" size={13} className="spin" /> : <Icon name="plug" size={13} />} Mount
                         </button>
                       ) : null}
+                      {!mounted && !volume.capabilities?.mount && volume.capabilities?.reason ? (
+                        <span className="tiny faint">{volume.capabilities.reason}</span>
+                      ) : null}
+                      {mounted ? (
+                        <span
+                          className="row"
+                          style={{ gap: 6 }}
+                          title={managed
+                            ? "Read/write lets Aurora and the Vault save files. Read-only lets Aurora only read them."
+                            : "Mounted by the system. Change its mode where it is mounted."}
+                        >
+                          <Switch
+                            checked={!volume.read_only}
+                            disabled={!managed || busy === accessKey}
+                            label="Read/write"
+                            onChange={(checked) => void run(
+                              accessKey,
+                              `/storage/volumes/${encodeURIComponent(volume.stable_id)}/access`,
+                              { read_only: !checked },
+                              `${volume.display_name} is now ${checked ? "read/write" : "read-only"}`,
+                            )}
+                          />
+                          <span className="tiny">{volume.read_only ? "Read-only" : "Read/write"}</span>
+                        </span>
+                      ) : null}
                       {volume.capabilities?.unmount ? (
                         <button
                           className="btn btn-sm"
                           disabled={busy === actionKey}
-                          title={volume.state === "mounted-external" ? "Release the system's mount without taking it over" : "Unmount from Aurora's mount root"}
-                          onClick={() => void run(actionKey, `/storage/volumes/${encodeURIComponent(volume.stable_id)}/unmount`, undefined, `${volume.display_name} unmounted`)}
+                          title="Unmount so the drive is safe to remove"
+                          onClick={() => void run(actionKey, `/storage/volumes/${encodeURIComponent(volume.stable_id)}/unmount`, undefined, `${volume.display_name} unmounted — safe to remove`)}
                         >
                           {busy === actionKey ? <Icon name="refresh" size={13} className="spin" /> : <Icon name="eject" size={13} />} Unmount
                         </button>
                       ) : null}
-                      {volume.mountpoint && volume.read_only && volume.approved ? (
+                      {!mounted && volume.capabilities?.eject ? (
                         <button
-                          className="btn btn-sm"
-                          disabled={busy === `access:${volume.stable_id}`}
-                          title="Unmount and mount again read/write, so Aurora can save files here"
-                          onClick={() => void run(
-                            `access:${volume.stable_id}`,
-                            `/storage/volumes/${encodeURIComponent(volume.stable_id)}/access`,
-                            { read_only: false },
-                            `${volume.display_name} is now read/write`,
-                          )}
+                          className="btn btn-sm btn-ghost"
+                          disabled={busy === `eject:${volume.stable_id}`}
+                          title="Power the drive down so it is safe to remove"
+                          onClick={() => void run(`eject:${volume.stable_id}`, `/storage/volumes/${encodeURIComponent(volume.stable_id)}/eject`, undefined, `${volume.display_name} is safe to remove`)}
                         >
-                          {busy === `access:${volume.stable_id}` ? <Icon name="refresh" size={13} className="spin" /> : <Icon name="edit" size={13} />} Allow writes
-                        </button>
-                      ) : null}
-                      {volume.mountpoint && !volume.read_only && volume.access?.write === false ? (
-                        <>
-                          <button
-                            className="btn btn-sm"
-                            disabled={busy === `grant:${volume.stable_id}`}
-                            title="Give Aurora's service user ownership of the drive's top folder"
-                            onClick={() => void run(
-                              `grant:${volume.stable_id}`,
-                              `/storage/volumes/${encodeURIComponent(volume.stable_id)}/grant-access`,
-                              { recursive: false },
-                              `Write access repaired on ${volume.display_name}`,
-                            )}
-                          >
-                            {busy === `grant:${volume.stable_id}` ? <Icon name="refresh" size={13} className="spin" /> : <Icon name="shieldCheck" size={13} />} Fix write access
-                          </button>
-                          <button
-                            className="btn btn-sm btn-ghost"
-                            disabled={busy === `grantAll:${volume.stable_id}`}
-                            title="Also repair every existing folder on the drive (can take a while)"
-                            onClick={() => void run(
-                              `grantAll:${volume.stable_id}`,
-                              `/storage/volumes/${encodeURIComponent(volume.stable_id)}/grant-access`,
-                              { recursive: true },
-                              `Ownership repaired across ${volume.display_name}`,
-                            )}
-                          >
-                            {busy === `grantAll:${volume.stable_id}` ? <Icon name="refresh" size={13} className="spin" /> : <Icon name="folder" size={13} />} All folders
-                          </button>
-                        </>
-                      ) : null}
-                      <button className="btn btn-sm" onClick={() => openEdit(volume)}>
-                        <Icon name="settings" size={13} /> Policy
-                      </button>
-                      {volume.state === "mounted" && volume.capabilities?.eject ? (
-                        <button className="btn btn-sm btn-ghost" onClick={() => setConfirmEject(volume)} title="Unmount and power down">
-                          <Icon name="eject" size={13} /> Eject
+                          {busy === `eject:${volume.stable_id}` ? <Icon name="refresh" size={13} className="spin" /> : <Icon name="eject" size={13} />} Eject
                         </button>
                       ) : null}
                     </div>
@@ -430,7 +359,7 @@ export function Storage() {
                   ? "lsblk + kernel mount tables · plug-in mass storage only"
                   : "unsupported host — no block devices assumed"}
               </dd>
-              <dt>Approved policy</dt><dd>{data.policy.auto_mount_default ? "auto-mount allowed" : "manual mount only"} · destructive operations {data.policy.destructive_operations}</dd>
+              <dt>Storage policy</dt><dd>plug-in drives mount automatically · internal disks untouched · destructive operations {data.policy.destructive_operations}</dd>
             </dl>
             {data.discovery ? (
               <div className="stack" style={{ gap: 5, marginTop: 12 }}>
@@ -561,87 +490,6 @@ export function Storage() {
       </div>
 
       <DuplicatesPanel roots={roots.data?.items ?? []} />
-
-      {editing ? (
-        <Modal
-          title={`Policy for ${editing.display_name}`}
-          subtitle="Saved against the stable identity, revalidated before every mount."
-          onClose={() => setEditing(null)}
-          icon="shield"
-          footer={
-            <>
-              <button className="btn" onClick={() => setEditing(null)}>Cancel</button>
-              <button className="btn btn-primary" onClick={() => void saveApproval()} disabled={busy === "approve"}>
-                {busy === "approve" ? <Icon name="refresh" size={14} className="spin" /> : <Icon name="save" size={14} />} Save policy
-              </button>
-            </>
-          }
-        >
-          <div className="stack">
-            <div className="setting-row">
-              <div className="info"><strong>Approve this device</strong><span>Only approved devices can be mounted by Aurora.</span></div>
-              <Switch checked={form.approved} onChange={(value) => setForm({ ...form, approved: value })} label="Approve device" />
-            </div>
-            <div className="setting-row">
-              <div className="info"><strong>Mount read-only</strong><span>Recommended. Writes can be enabled later by changing this policy.</span></div>
-              <Switch checked={form.read_only} onChange={(value) => setForm({ ...form, read_only: value })} label="Mount read-only" />
-            </div>
-            <div className="setting-row">
-              <div className="info"><strong>Auto-mount on connect</strong><span>Off by default. Only this exact stable identity will be mounted.</span></div>
-              <Switch checked={form.auto_mount} onChange={(value) => setForm({ ...form, auto_mount: value })} label="Auto-mount" />
-            </div>
-            <div className="form-grid">
-              <div className="field">
-                <label htmlFor="label">Custom label</label>
-                <input id="label" type="text" value={form.label} maxLength={64} onChange={(event) => setForm({ ...form, label: event.target.value })} placeholder="e.g. Studio SSD" />
-              </div>
-              <div className="field">
-                <label htmlFor="role">Role</label>
-                <select id="role" value={form.role} onChange={(event) => setForm({ ...form, role: event.target.value })}>
-                  {Object.entries(ROLE_LABEL).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-                </select>
-              </div>
-            </div>
-            <dl className="kv" style={{ marginTop: 4 }}>
-              <dt>Stable identity</dt><dd>{editing.stable_id}</dd>
-              <dt>Device path</dt><dd>{editing.device || "unavailable"}</dd>
-              <dt>Capacity</dt><dd>{bytes(editing.size)}</dd>
-              <dt>Last seen</dt><dd>{dateTime(new Date().toISOString())}</dd>
-            </dl>
-            <Callout>
-              Aurora will never format, repartition or repair this device. Unknown devices stay unmounted, and a failed read-only mount never falls back to writable.
-            </Callout>
-          </div>
-        </Modal>
-      ) : null}
-
-      {confirmEject ? (
-        <Modal
-          title={`Eject ${confirmEject.display_name}?`}
-          subtitle="Only offered when the volume supports a safe eject."
-          onClose={() => setConfirmEject(null)}
-          icon="eject"
-          footer={
-            <>
-              <button className="btn" onClick={() => setConfirmEject(null)}>Cancel</button>
-              <button
-                className="btn btn-primary"
-                onClick={() => {
-                  const volume = confirmEject;
-                  setConfirmEject(null);
-                  void run(`eject:${volume.stable_id}`, `/storage/volumes/${encodeURIComponent(volume.stable_id)}/eject`, undefined, `${volume.display_name} ejected`);
-                }}
-              >
-                Unmount and eject
-              </button>
-            </>
-          }
-        >
-          <p className="small muted">
-            Aurora will unmount the volume gracefully and ask the device to power down. If it is busy, the eject is refused — no forced unmount is attempted.
-          </p>
-        </Modal>
-      ) : null}
     </div>
   );
 }

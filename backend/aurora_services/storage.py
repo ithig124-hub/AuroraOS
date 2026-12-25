@@ -390,6 +390,10 @@ def _disk_usage(mountpoint: str) -> tuple[int | None, int | None]:
 ACCESS_TTL = 30.0
 WRITE_PROBE_NAME = ".aurora-write-test"
 _access_cache: dict[str, tuple[float, dict]] = {}
+# Drives the owner unmounted (or ejected) by hand. The watcher leaves them
+# alone until the drive is unplugged, mounted again, or the API restarts, so
+# pressing Unmount is not undone a few seconds later.
+_manual_unmounts: set[str] = set()
 
 
 def _account_name(uid: int, gid: int) -> str:
@@ -627,60 +631,32 @@ def _derive_linux_state(volume: Volume, settings: Settings) -> None:
         volume.state = "unsupported"
         volume.capabilities["reason"] = f"Filesystem '{volume.fstype}' is not supported for mounting."
         return
+    helper = platform_info.helper_available()
     if volume.mountpoint:
-        helper = platform_info.helper_available()
+        # 1.0.7: a mounted drive is used where it is. Aurora mounts plug-in
+        # drives under its own mount root; if the system mounted the drive
+        # first (under /media or anywhere else), Aurora uses that mount and
+        # shows the drive as mounted. There is no approval or take-over step.
         inside = _inside(Path(volume.mountpoint), settings.mount_root)
-        external = mounted_outside(volume.mountpoint)
-        if inside:
-            volume.state = "read-only" if volume.read_only else "mounted"
-            volume.capabilities["unmount"] = helper
-            volume.capabilities["eject"] = volume.removable and helper
-            return
-        volume.state = "mounted-external"
-        if not external:
+        managed = inside or mounted_outside(volume.mountpoint)
+        volume.state = "read-only" if volume.read_only else "mounted"
+        volume.capabilities["unmount"] = helper and managed
+        volume.capabilities["eject"] = volume.removable and helper and managed
+        if not managed:
             volume.capabilities["reason"] = (
-                "Mounted outside Aurora's mount root and outside the media roots it "
-                "manages, so Aurora will not touch it."
+                "Mounted by the system outside the places Aurora manages. Aurora uses it where it is."
             )
-            return
-        # A desktop mount under /media or /run/media: Aurora can unmount it and
-        # mount the volume itself, at the identity it was approved under.
-        can_adopt = (
-            helper
-            and volume.approved
-            and bool(volume.stable_id)
-            and volume.fstype in SUPPORTED_FILESYSTEMS
-        )
-        volume.capabilities["unmount"] = helper
-        volume.capabilities["adopt"] = can_adopt
-        if can_adopt:
-            volume.capabilities["reason"] = (
-                f"Mounted by the system at {volume.mountpoint}. Taking it over unmounts "
-                "it there first, then mounts it under Aurora's own mount root."
-            )
-        elif not volume.approved:
-            volume.capabilities["reason"] = (
-                "Mounted by the system. Approve the device to let Aurora take the mount over."
-            )
-        elif volume.fstype not in SUPPORTED_FILESYSTEMS:
-            volume.capabilities["reason"] = (
-                f"Filesystem '{volume.fstype}' is not supported for mounting."
-            )
-        else:
-            volume.capabilities["reason"] = "Privileged helper unavailable on this host."
-        return
-    if not volume.approved:
-        volume.state = "detected"
-        volume.capabilities["reason"] = "Not approved. Approve the exact device before mounting."
         return
     if not volume.stable_id:
         volume.state = "ambiguous"
         volume.capabilities["reason"] = "No stable identity is available, so Aurora will not mount it."
         return
-    can_mount = platform_info.helper_available()
-    volume.capabilities["mount"] = can_mount
+    # A plug-in drive is mounted at once, with no approval click. The row the
+    # helper reads is written by mount() itself.
+    volume.capabilities["mount"] = helper
+    volume.capabilities["eject"] = volume.removable and helper
     volume.state = "unmounted"
-    volume.capabilities["reason"] = "" if can_mount else "Privileged helper unavailable on this host."
+    volume.capabilities["reason"] = "" if helper else "Privileged helper unavailable on this host."
 
 
 def _inside(path: Path, root: Path) -> bool:
@@ -854,7 +830,7 @@ def _windows_volumes(excluded: list[dict] | None = None) -> list[Volume]:
             identity_source="drive path (not stable)",
             warnings=["Windows development host: Aurora mount actions are Linux-only."],
         )
-        volume.state = "mounted-external"
+        volume.state = "mounted"
         volume.capabilities = {
             "mount": False,
             "unmount": False,
@@ -1041,9 +1017,10 @@ def discover(
             volume.auto_mount = bool(record["auto_mount"])
             volume.role = record["role"]
             volume.label_override = record["label"]
-            # A saved policy only applies to an approved device. For a mounted
-            # volume the kernel's read-only flag is always reported truthfully.
-            if volume.approved and not volume.mountpoint:
+            # A read-only choice saved from the Storage switch applies to an
+            # unmounted volume. For a mounted volume the kernel's read-only
+            # flag is always reported truthfully.
+            if not volume.mountpoint:
                 volume.read_only = volume.read_only or bool(record["read_only"])
         if sys.platform.startswith("linux") and not volume.demo:
             _derive_linux_state(volume, settings)
@@ -1202,8 +1179,7 @@ def adopt(settings: Settings, stable_id: str, actor: str) -> dict:
             "That volume is mounted outside Aurora's mount root and outside the media roots it manages.",
             409,
         )
-    if not volume.approved:
-        raise StorageError("not_approved", "Approve this device before Aurora mounts it.", 409)
+    _ensure_policy(settings, volume)
     previous = volume.mountpoint
     reply = _helper_call(settings, {"action": "storage.unmount", "params": {"target": previous}})
     if not reply.get("ok"):
@@ -1264,12 +1240,42 @@ def _adopt_managed_mount(settings: Settings, volume: Volume, actor: str) -> dict
     return fresh.to_dict()
 
 
+def _ensure_policy(settings: Settings, volume: Volume) -> None:
+    """Record a plug-in drive as usable without an approval click.
+
+    1.0.7 removed the approval step: a plugged-in drive is mounted at once.
+    The helper still re-reads the SQLite row before every mount, so the row is
+    written here when it is missing, or when an old record says the drive is
+    not approved. A read-only choice made with the Storage switch is kept.
+    """
+    stamp = db.utcnow()
+    with db.session(settings) as conn:
+        conn.execute(
+            "INSERT INTO volumes(stable_id, label, role, approved, auto_mount, read_only, "
+            "first_seen, last_seen) VALUES (?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(stable_id) DO UPDATE SET approved=1, auto_mount=1, "
+            "last_seen=excluded.last_seen",
+            (
+                volume.stable_id,
+                volume.label_override,
+                volume.role or "general",
+                1,
+                1,
+                1 if volume.read_only else 0,
+                stamp,
+                stamp,
+            ),
+        )
+    volume.approved = True
+    volume.auto_mount = True
+
+
 def validate_mount(settings: Settings, volume: Volume, target: Path) -> list[str]:
     problems: list[str] = []
     if volume.system:
         problems.append("This device hosts the running system.")
-    if not volume.approved:
-        problems.append("The device is not approved.")
+    if not is_plug_in(volume):
+        problems.append("This device is not a plug-in drive, so Aurora will not mount it.")
     if not volume.stable_id:
         problems.append("The device has no stable identity.")
     if volume.fstype not in SUPPORTED_FILESYSTEMS:
@@ -1289,10 +1295,19 @@ def mount(settings: Settings, stable_id: str, actor: str) -> dict:
     available, reason = platform_info.probe_mount_support()
     if not available:
         raise StorageError("not_supported", reason or "Mounting is unavailable on this host.")
+    _manual_unmounts.discard(stable_id)
     # Identity is re-read from the kernel immediately before acting.
     volume = find_volume(settings, stable_id, fresh=True)
-    if volume.mountpoint and _inside(Path(volume.mountpoint), settings.mount_root):
-        return _adopt_managed_mount(settings, volume, actor)
+    if volume.mountpoint:
+        if _inside(Path(volume.mountpoint), settings.mount_root):
+            return _adopt_managed_mount(settings, volume, actor)
+        # The system already mounted it: Aurora uses it where it is.
+        volume.access = probe_access(volume, cache=False)
+        return volume.to_dict()
+    # No approval click: record the drive now with the safe defaults (read/write
+    # unless the drive or the Storage switch says read-only).
+    _ensure_policy(settings, volume)
+    volume.approved = True
     target = mount_target_for(settings, volume)
     problems = validate_mount(settings, volume, target)
     if problems:
@@ -1397,8 +1412,7 @@ def set_access(settings: Settings, stable_id: str, *, read_only: bool, actor: st
     volume = find_volume(settings, stable_id, fresh=True)
     if volume.system:
         raise StorageError("protected_device", "The system device's mount options are not Aurora's to change.", 400)
-    if not volume.approved:
-        raise StorageError("not_approved", "Approve this device before choosing how it is mounted.", 409)
+    _ensure_policy(settings, volume)
     with db.session(settings) as conn:
         conn.execute(
             "UPDATE volumes SET read_only = ?, last_seen = ? WHERE stable_id = ?",
@@ -1413,7 +1427,7 @@ def set_access(settings: Settings, stable_id: str, *, read_only: bool, actor: st
     if not _inside(Path(fresh.mountpoint), settings.mount_root):
         raise StorageError(
             "not_managed",
-            "That drive is mounted outside Aurora's mount root. Take it over first, then change its access.",
+            "That drive is mounted by the system outside Aurora's mount root, so Aurora cannot change its access here.",
             409,
         )
 
@@ -1527,6 +1541,7 @@ def unmount(settings: Settings, stable_id: str, actor: str) -> dict:
                 409,
             )
         raise StorageError(error.get("code", "unmount_failed"), message, 409)
+    _manual_unmounts.add(stable_id)
     time.sleep(0.3)
     _forget_access(stable_id)
     fresh = find_volume(settings, stable_id, fresh=True)
@@ -1552,6 +1567,7 @@ def eject(settings: Settings, stable_id: str, actor: str) -> dict:
         with db.session(settings) as conn:
             db.audit(conn, actor, "storage.eject", stable_id, "error", str(error.get("message"))[:300])
         raise StorageError(error.get("code", "eject_failed"), error.get("message", "Eject failed."), 409)
+    _manual_unmounts.add(stable_id)
     with db.session(settings) as conn:
         db.audit(conn, actor, "storage.eject", stable_id, "ok")
     return {"ok": True}
@@ -1569,9 +1585,11 @@ def summary(settings: Settings, *, fresh: bool = False) -> dict:
         "scope": "media",
         "count": len(volumes),
         "approved": sum(1 for v in volumes if v.approved),
-        "mounted": len(managed),
+        # 1.0.7: a drive the system mounted counts as mounted too. Aurora uses
+        # it where it is, so the page and the Vault agree on what is available.
+        "mounted": len(mounted),
         "mounted_external": len(mounted) - len(managed),
-        "read_only": sum(1 for v in managed if v.access.get("write") is False),
+        "read_only": sum(1 for v in mounted if v.access.get("write") is False),
         "capacity": total,
         "used": used,
         "free": max(0, total - used) if total else None,
@@ -1674,6 +1692,10 @@ class AutoMounter:
             volumes = discover(settings, fresh=True)
         except StorageError:
             return []
+        # A drive that is gone (unplugged) forgets its manual unmount, so the
+        # next time it is plugged in Aurora mounts it again.
+        present = {volume.stable_id for volume in volumes if volume.stable_id}
+        _manual_unmounts.intersection_update(present)
         results: list[dict] = []
         now = time.time()
         for volume in volumes:
@@ -1682,6 +1704,9 @@ class AutoMounter:
             if volume.fstype not in SUPPORTED_FILESYSTEMS:
                 continue
             stable_id = volume.stable_id
+            if stable_id in _manual_unmounts:
+                # The owner pressed Unmount or Eject; leave the drive alone.
+                continue
             if not volume.approved:
                 _auto_approve_for_vault(settings, volume)
                 volume.approved = True
