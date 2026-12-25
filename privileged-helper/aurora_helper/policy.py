@@ -673,6 +673,133 @@ def op_storage_grant_access(ctx: Context, params: dict, peer: str = "") -> dict:
     }
 
 
+def _smart_faults(data: dict) -> list[str]:
+    """Read-only summary of the SMART counters that usually mean a failing drive."""
+    faults: list[str] = []
+    table = (data.get("ata_smart_attributes") or {}).get("table") or []
+    labels = {
+        5: "Reallocated sectors", 187: "Reported uncorrectable", 197: "Pending sectors",
+        198: "Offline uncorrectable", 199: "CRC errors",
+    }
+    if isinstance(table, list):
+        for row in table:
+            if not isinstance(row, dict):
+                continue
+            raw = (row.get("raw") or {}).get("value")
+            label = labels.get(row.get("id"))
+            if label and isinstance(raw, (int, float)) and raw > 0:
+                faults.append(f"{label}: {int(raw)}")
+    nvme = data.get("nvme_smart_health_information_log")
+    if isinstance(nvme, dict):
+        if nvme.get("media_errors"):
+            faults.append(f"Media errors: {nvme['media_errors']}")
+        if isinstance(nvme.get("percentage_used"), (int, float)) and nvme["percentage_used"] >= 90:
+            faults.append(f"Wear: {nvme['percentage_used']}% used")
+    return faults
+
+
+def op_storage_health(ctx: Context, params: dict, peer: str = "") -> dict:
+    """Read-only SMART health check through smartctl, where the bridge allows it."""
+    device = str(params.get("device") or "")
+    if not DEVICE_RE.match(device):
+        raise HelperError("invalid_device", "Device path is not an acceptable block device path.")
+    if _is_system_device(device):
+        raise HelperError("protected_device", "Refusing to probe the running system device.")
+    smartctl = shutil.which("smartctl") or next(
+        (path for path in ("/usr/sbin/smartctl", "/sbin/smartctl") if Path(path).exists()), ""
+    )
+    if not smartctl:
+        return {
+            "supported": False, "passed": None, "device": device,
+            "summary": "Drive health needs smartmontools (smartctl), which is not installed.",
+            "reason": "Install smartmontools to see SMART health where the USB bridge supports it.",
+            "temperature_c": None, "power_on_hours": None, "faults": [],
+        }
+    if ctx.dry_run:
+        return {"supported": True, "passed": None, "device": device, "dry_run": True,
+                "summary": "Health check not run in dry-run mode.", "faults": []}
+    try:
+        result = _run([smartctl, "-H", "-j", "-A", device], timeout=20)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"supported": False, "passed": None, "device": device,
+                "summary": "Drive health could not be read.", "reason": str(exc)[:200], "faults": []}
+    text = (result.stdout or "").strip()
+    data: dict = {}
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                data = parsed
+        except json.JSONDecodeError:
+            data = {}
+    if not data:
+        reason = (result.stderr or result.stdout or "smartctl could not read this drive.").strip()[:240]
+        return {
+            "supported": False, "passed": None, "device": device,
+            "summary": "SMART health is not available for this drive.", "reason": reason, "faults": [],
+        }
+    status = data.get("smart_status")
+    passed = status.get("passed") if isinstance(status, dict) else None
+    nvme = data.get("nvme_smart_health_information_log")
+    if passed is None and isinstance(nvme, dict):
+        passed = nvme.get("critical_warning", 0) == 0
+    temperature = data.get("temperature") if isinstance(data.get("temperature"), dict) else {}
+    power = data.get("power_on_time") if isinstance(data.get("power_on_time"), dict) else {}
+    faults = _smart_faults(data)
+    if passed is True:
+        summary = "SMART passed" + (" with warnings." if faults else ".")
+    elif passed is False:
+        summary = "SMART reports a failing drive. Back up its files and replace it."
+    else:
+        summary = "SMART is not supported by this USB bridge."
+    audit(ctx, "storage.health", "ok", f"{device} passed={passed} faults={len(faults)}", peer)
+    return {
+        "supported": passed is not None or bool(faults),
+        "passed": passed,
+        "device": device,
+        "summary": summary,
+        "reason": "" if passed is not None else "The USB bridge did not return a SMART health status.",
+        "temperature_c": temperature.get("current"),
+        "power_on_hours": power.get("hours"),
+        "faults": faults,
+    }
+
+
+def op_storage_kernel_logs(ctx: Context, params: dict, peer: str = "") -> dict:
+    """Recent kernel lines about USB, block devices and filesystems (read-only)."""
+    try:
+        count = int(params.get("lines") or 80)
+    except (TypeError, ValueError):
+        count = 80
+    count = max(10, min(count, 400))
+    if ctx.dry_run:
+        return {"lines": [], "source": "dry-run", "reason": "Dry run.", "total": 0}
+    if shutil.which("journalctl"):
+        argv = ["journalctl", "-k", "-n", str(count), "--no-pager", "-o", "short-iso"]
+        source = "journalctl"
+    elif shutil.which("dmesg"):
+        argv = ["dmesg", "--time-format", "iso"]
+        source = "dmesg"
+    else:
+        return {"lines": [], "source": "", "reason": "Neither journalctl nor dmesg is available.", "total": 0}
+    try:
+        result = _run(argv, timeout=12)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"lines": [], "source": source, "reason": str(exc)[:200], "total": 0}
+    if result.returncode != 0:
+        reason = (result.stderr or result.stdout or "The kernel log is not readable.").strip()[:200]
+        return {"lines": [], "source": source, "reason": reason, "total": 0}
+    pattern = re.compile(
+        r"(usb|mmc|sd[a-z]|ext4|vfat|exfat|ntfs|i/o error|read-only|remount|"
+        r"over-current|under-voltage|voltage|reset|disconnect|failed|error)",
+        re.I,
+    )
+    all_lines = [line for line in (result.stdout or "").splitlines() if line.strip()]
+    selected = [line[:400] for line in all_lines if pattern.search(line)]
+    audit(ctx, "storage.kernel_logs", "ok", f"{source}: {len(selected)} matching lines", peer)
+    return {"lines": selected[-40:], "source": source, "total": len(all_lines), "reason": ""}
+
+
 def op_service_action(ctx: Context, params: dict, peer: str = "") -> dict:
     unit = str(params.get("unit") or "")
     action = str(params.get("action") or "")
@@ -716,6 +843,8 @@ OPERATIONS = {
     "storage.unmount": op_storage_unmount,
     "storage.eject": op_storage_eject,
     "storage.grant_access": op_storage_grant_access,
+    "storage.health": op_storage_health,
+    "storage.kernel_logs": op_storage_kernel_logs,
     "service.action": op_service_action,
     "package.change": op_app_package,
 }

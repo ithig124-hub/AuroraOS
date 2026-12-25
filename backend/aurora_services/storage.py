@@ -135,6 +135,9 @@ class Volume:
     used: int | None = None
     free: int | None = None
     mountpoint: str | None = None
+    # Saved path for this stable identity, so a drive keeps the same mount
+    # location across reboots and label edits (see mount_target_for).
+    mount_path: str = ""
     read_only: bool = False
     removable: bool = False
     hotplug: bool = False
@@ -144,6 +147,9 @@ class Volume:
     identity_source: str = ""
     approved: bool = False
     auto_mount: bool = False
+    # None means the default (auto-mount a plug-in drive); True/False is an
+    # explicit owner choice saved per stable identity.
+    auto_mount_choice: bool | None = None
     role: str = "general"
     label_override: str = ""
     warnings: list[str] = field(default_factory=list)
@@ -151,6 +157,7 @@ class Volume:
     # Whether Aurora's own process can read and write the mount, and why not.
     # Mounted is not the same as usable: the Vault writes as the service user.
     access: dict = field(default_factory=dict)
+    health: dict = field(default_factory=dict)
     demo: bool = False
 
     @property
@@ -1038,6 +1045,9 @@ def discover(
         if record:
             volume.approved = bool(record["approved"])
             volume.auto_mount = bool(record["auto_mount"])
+            volume.mount_path = str(record.get("mount_path") or "")
+            choice = record.get("auto_mount_choice")
+            volume.auto_mount_choice = None if choice is None else bool(choice)
             volume.role = record["role"]
             volume.label_override = record["label"]
             # A read-only choice saved from the Storage switch applies to an
@@ -1167,6 +1177,15 @@ def mount_target_for(settings: Settings, volume: Volume) -> Path:
     mount; it is only used as the folder name when the drive carries no label,
     and as a suffix when two connected drives share one.
     """
+    saved = (volume.mount_path or "").strip()
+    if saved:
+        candidate = Path(saved)
+        if (
+            candidate.is_absolute()
+            and _inside(candidate, settings.mount_root)
+            and candidate.resolve() != settings.mount_root.resolve()
+        ):
+            return candidate.resolve()
     label = (volume.label_override or volume.label or "").strip()
     name = _slug(label)[:32] if label else ""
     if not name:
@@ -1246,8 +1265,8 @@ def _adopt_managed_mount(settings: Settings, volume: Volume, actor: str) -> dict
     now = db.utcnow()
     with db.session(settings) as conn:
         conn.execute(
-            "UPDATE volumes SET last_mount = ?, last_seen = ? WHERE stable_id = ?",
-            (now, now, fresh.stable_id),
+            "UPDATE volumes SET last_mount = ?, last_seen = ?, mount_path = ? WHERE stable_id = ?",
+            (now, now, point, fresh.stable_id),
         )
         db.audit(conn, actor, "storage.mount", fresh.stable_id, "ok", f"adopted existing mount at {point}")
         db.insert_notification(
@@ -1276,7 +1295,8 @@ def _ensure_policy(settings: Settings, volume: Volume) -> None:
         conn.execute(
             "INSERT INTO volumes(stable_id, label, role, approved, auto_mount, read_only, "
             "first_seen, last_seen) VALUES (?,?,?,?,?,?,?,?) "
-            "ON CONFLICT(stable_id) DO UPDATE SET approved=1, auto_mount=1, "
+            "ON CONFLICT(stable_id) DO UPDATE SET approved=1, "
+            "auto_mount=CASE WHEN volumes.auto_mount_choice = 0 THEN 0 ELSE 1 END, "
             "last_seen=excluded.last_seen",
             (
                 volume.stable_id,
@@ -1461,6 +1481,7 @@ def mount(settings: Settings, stable_id: str, actor: str) -> dict:
             db.audit(conn, actor, "storage.mount", stable_id, "error", str(error.get("message", ""))[:300])
         raise StorageError(error.get("code", "mount_failed"), error.get("message", "Mount failed."), 409)
 
+    _save_mount_path(settings, stable_id, target)
     # Verify the resulting state instead of trusting the exit code.
     time.sleep(0.4)
     fresh = find_volume(settings, stable_id, fresh=True)
@@ -1694,6 +1715,9 @@ def summary(settings: Settings, *, fresh: bool = False) -> dict:
         # 1.0.8: the drive the owner connected to the Aurora Library, by stable
         # identity, so the card can show it and Vault and Chronicle use it first.
         item["is_library"] = bool(chosen and v.stable_id == chosen)
+        # 1.0.10: health is cached and read-only; unsupported bridges say so.
+        if not v.system and not v.demo:
+            item["health"] = drive_health(settings, v)
         items.append(item)
     return {
         # Kept in the payload for the interface, which labels the list rather
@@ -1714,6 +1738,9 @@ def summary(settings: Settings, *, fresh: bool = False) -> dict:
         "mount_reason": platform_info.probe_mount_support()[1],
         "demo_mode": settings.demo_mode,
         "library_drive": chosen,
+        "settings": storage_settings(settings),
+        "support": filesystem_support(),
+        "expected_drive": expected_external_drive(settings),
         "discovery": excluded_report(),
         "volumes": items,
     }
@@ -1726,6 +1753,341 @@ def mount_candidates(settings: Settings) -> list[dict]:
         for v in discover(settings)
         if v.approved and v.auto_mount and not v.mountpoint and not v.system and v.stable_id
     ]
+
+
+# ---------------------------------------------------------------------------
+# Storage Manager 1.0.10: saved preferences, events, config backup, health
+# ---------------------------------------------------------------------------
+
+SETTING_AUTOMOUNT = "storage.automount_enabled"
+SETTING_AUTO_REPAIR = "storage.auto_repair_enabled"
+SETTING_ALLOW_LOCAL = "storage.allow_local_writes"
+
+
+def storage_settings(settings: Settings) -> dict:
+    """Owner choices for the automatic storage behaviour, with safe defaults."""
+    defaults = {
+        "automount_enabled": True,
+        "auto_repair_enabled": True,
+        "allow_local_writes": False,
+    }
+    try:
+        with db.session(settings) as conn:
+            return {
+                "automount_enabled": bool(db.get_setting(conn, SETTING_AUTOMOUNT, True)),
+                "auto_repair_enabled": bool(db.get_setting(conn, SETTING_AUTO_REPAIR, True)),
+                "allow_local_writes": bool(db.get_setting(conn, SETTING_ALLOW_LOCAL, False)),
+            }
+    except Exception:
+        return defaults
+
+
+def _save_mount_path(settings: Settings, stable_id: str, target: Path) -> None:
+    if not STABLE_ID_RE.match(stable_id or ""):
+        return
+    try:
+        with db.session(settings) as conn:
+            conn.execute(
+                "UPDATE volumes SET mount_path = ? WHERE stable_id = ?",
+                (str(target), stable_id),
+            )
+    except Exception:
+        pass
+
+
+def list_config_backups(settings: Settings) -> list[dict]:
+    folder = settings.data_dir / "backups" / "storage-config"
+    if not folder.is_dir():
+        return []
+    items = []
+    for path in sorted(folder.glob("storage-config-*.json"), reverse=True)[:20]:
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        items.append({"name": path.name, "path": str(path), "size": stat.st_size,
+                      "modified": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(stat.st_mtime))})
+    return items
+
+
+def backup_storage_config(settings: Settings, actor: str = "system", reason: str = "") -> dict:
+    """Save the current drive configuration before Aurora changes it.
+
+    Keeps one small JSON file (volume rows, storage settings, and a copy of
+    /etc/fstab when it is readable) under backups/storage-config. No drive is
+    touched and no existing backup is replaced.
+    """
+    folder = settings.data_dir / "backups" / "storage-config"
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{int(time.time() * 1000) % 1000:03d}"
+    payload: dict = {"ts": db.utcnow(), "actor": actor, "reason": reason[:200]}
+    try:
+        with db.session(settings) as conn:
+            payload["volumes"] = [dict(row) for row in conn.execute("SELECT * FROM volumes ORDER BY stable_id")]
+            payload["settings"] = {
+                key: db.get_setting(conn, key)
+                for key in (
+                    SETTING_AUTOMOUNT, SETTING_AUTO_REPAIR, SETTING_ALLOW_LOCAL,
+                    LIBRARY_DRIVE_SETTING, "storage.preferred_drives", "storage.auto_mount_approved",
+                )
+            }
+    except Exception as exc:
+        payload["volumes"] = []
+        payload["error"] = str(exc)[:200]
+    try:
+        payload["fstab"] = Path("/etc/fstab").read_text(encoding="utf-8", errors="replace")[:20000]
+    except OSError:
+        payload["fstab"] = ""
+    path = folder / f"storage-config-{stamp}.json"
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    # Keep the folder small: only the twenty newest snapshots stay.
+    for old in sorted(folder.glob("storage-config-*.json"), reverse=True)[20:]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    return {"path": str(path), "name": path.name, "ts": payload["ts"], "reason": reason,
+            "volumes": len(payload.get("volumes") or [])}
+
+
+def log_event(
+    settings: Settings,
+    kind: str,
+    message: str,
+    *,
+    severity: str = "info",
+    stable_id: str = "",
+    detail: str = "",
+    notify: bool = False,
+) -> int | None:
+    """Append one row to the storage event log, and optionally notify."""
+    level = {"success": "success", "warning": "warning", "error": "error"}.get(severity, "info")
+    try:
+        with db.session(settings) as conn:
+            cur = conn.execute(
+                "INSERT INTO storage_events(ts, stable_id, kind, severity, message, detail) "
+                "VALUES (?,?,?,?,?,?)",
+                (db.utcnow(), stable_id or "", kind, severity, message[:300], detail[:1000]),
+            )
+            event_id = int(cur.lastrowid) if cur.lastrowid else None
+            if notify:
+                db.insert_notification(conn, level, message[:120], detail[:500] or message, source="storage")
+            return event_id
+    except Exception:
+        return None
+
+
+def list_events(settings: Settings, limit: int = 50) -> list[dict]:
+    limit = max(1, min(int(limit or 50), 200))
+    try:
+        with db.session(settings) as conn:
+            rows = conn.execute(
+                "SELECT id, ts, stable_id, kind, severity, message, detail "
+                "FROM storage_events ORDER BY ts DESC, id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+    except Exception:
+        return []
+
+
+def set_storage_settings(settings: Settings, changes: dict, actor: str) -> dict:
+    """Save storage behaviour choices, backing up the old configuration first."""
+    keys = {
+        "automount_enabled": SETTING_AUTOMOUNT,
+        "auto_repair_enabled": SETTING_AUTO_REPAIR,
+        "allow_local_writes": SETTING_ALLOW_LOCAL,
+    }
+    clean: dict[str, bool] = {}
+    for name, value in (changes or {}).items():
+        if name not in keys:
+            raise StorageError("invalid_setting", f"Unknown storage setting '{name}'.", 400)
+        if not isinstance(value, bool):
+            raise StorageError("invalid_setting", f"'{name}' must be true or false.", 400)
+        clean[name] = value
+    if not clean:
+        return storage_settings(settings)
+    before = storage_settings(settings)
+    if any(before.get(name) != value for name, value in clean.items()):
+        backup_storage_config(settings, actor, reason="storage settings " + ", ".join(sorted(clean)))
+    with db.session(settings) as conn:
+        for name, value in clean.items():
+            db.set_setting(conn, keys[name], value, actor=actor)
+        db.audit(conn, actor, "storage.settings", detail=json.dumps(clean, sort_keys=True))
+    detail = ", ".join(f"{name}={value}" for name, value in sorted(clean.items()))
+    log_event(settings, "settings", "Storage settings changed", stable_id="", detail=detail)
+    return storage_settings(settings)
+
+
+def set_auto_mount(settings: Settings, stable_id: str, *, auto_mount: bool, actor: str) -> dict:
+    """Save one drive's auto-mount choice, keyed by its stable identity."""
+    if not STABLE_ID_RE.match(stable_id or ""):
+        raise StorageError("invalid_identity", "Malformed volume identifier.", 400)
+    volume = find_volume(settings, stable_id, fresh=True)
+    if volume.system:
+        raise StorageError("protected_device", "The system device cannot be auto-mounted.", 400)
+    backup_storage_config(settings, actor, reason=f"auto-mount {stable_id}={auto_mount}")
+    stamp = db.utcnow()
+    with db.session(settings) as conn:
+        conn.execute(
+            "INSERT INTO volumes(stable_id, label, role, approved, auto_mount, read_only, "
+            "auto_mount_choice, first_seen, last_seen) VALUES (?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(stable_id) DO UPDATE SET approved=1, auto_mount=excluded.auto_mount, "
+            "auto_mount_choice=excluded.auto_mount_choice, last_seen=excluded.last_seen",
+            (
+                stable_id, volume.label_override, volume.role or "general", 1,
+                1 if auto_mount else 0, 1 if volume.read_only else 0,
+                1 if auto_mount else 0, stamp, stamp,
+            ),
+        )
+        db.audit(conn, actor, "storage.auto_mount", stable_id, detail=f"auto_mount={auto_mount}")
+    if not auto_mount:
+        _manual_unmounts.add(stable_id)
+    else:
+        _manual_unmounts.discard(stable_id)
+    log_event(settings, "auto_mount", f"Auto-mount is {'on' if auto_mount else 'off'} for {volume.display_name}",
+              stable_id=stable_id, detail=f"actor={actor}")
+    fresh = find_volume(settings, stable_id, fresh=True)
+    return fresh.to_dict()
+
+
+def expected_external_drive(settings: Settings) -> dict:
+    """The external drive Aurora expects for the Vault, and why it matters.
+
+    The chosen Aurora Library drive comes first; otherwise the drive mounted
+    most recently is the one that was in use. When either is missing, writes
+    must not silently land on the system disk.
+    """
+    chosen = library_drive_id(settings)
+    try:
+        with db.session(settings) as conn:
+            if chosen:
+                row = conn.execute("SELECT label, mount_path FROM volumes WHERE stable_id = ?", (chosen,)).fetchone()
+                label = (row["label"] if row and row["label"] else "") or chosen
+                return {"expected": True, "stable_id": chosen, "label": label, "reason": "library_drive"}
+            row = conn.execute(
+                "SELECT stable_id, label FROM volumes WHERE last_mount IS NOT NULL AND last_mount <> '' "
+                "ORDER BY last_mount DESC LIMIT 1"
+            ).fetchone()
+            if row is not None:
+                return {"expected": True, "stable_id": row["stable_id"],
+                        "label": row["label"] or row["stable_id"], "reason": "last_mounted"}
+    except Exception:
+        pass
+    return {"expected": False, "stable_id": "", "label": "", "reason": ""}
+
+
+def verify_mounted(settings: Settings, path: str) -> tuple[bool, str]:
+    """Whether the kernel mount table really has a mount at this path."""
+    if not path:
+        return False, "No mount point was given."
+    if not sys.platform.startswith("linux"):
+        return True, ""
+    target = os.path.realpath(path)
+    for entry in _kernel_mounts():
+        if entry.get("mountpoint") and os.path.realpath(entry["mountpoint"]) == target:
+            return True, entry.get("source") or ""
+    return False, f"{path} is not a mount point in the kernel mount table."
+
+
+def _kernel_filesystems() -> set[str]:
+    try:
+        text = Path("/proc/filesystems").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return set()
+    return {line.split()[-1] for line in text.splitlines() if line.strip()}
+
+
+def filesystem_support() -> list[dict]:
+    """Support for the four filesystem families the Storage Manager documents."""
+    kernel = _kernel_filesystems()
+    ntfs3 = "ntfs3" in kernel
+    ntfs3g = bool(
+        shutil.which("mount.ntfs-3g")
+        or Path("/sbin/mount.ntfs-3g").exists()
+        or Path("/usr/sbin/mount.ntfs-3g").exists()
+    )
+    exfat_kernel = "exfat" in kernel
+    exfat_fuse = bool(shutil.which("mount.exfat-fuse") or Path("/sbin/mount.exfat-fuse").exists())
+    rows = [
+        {
+            "name": "ext4", "fstype": "ext4", "available": "ext4" in kernel,
+            "driver": "ext4 kernel driver" if "ext4" in kernel else "",
+            "note": "" if "ext4" in kernel else "The kernel ext4 driver is not listed in /proc/filesystems.",
+        },
+        {
+            "name": "FAT32", "fstype": "vfat", "available": "vfat" in kernel,
+            "driver": "vfat kernel driver" if "vfat" in kernel else "",
+            "note": "" if "vfat" in kernel else "The kernel vfat driver is not listed in /proc/filesystems.",
+        },
+        {
+            "name": "exFAT", "fstype": "exfat", "available": exfat_kernel or exfat_fuse,
+            "driver": "exfat kernel driver" if exfat_kernel else ("exfat-fuse" if exfat_fuse else ""),
+            "note": "" if (exfat_kernel or exfat_fuse)
+                    else "Install exfatprogs (or a kernel with exFAT support) to mount exFAT drives.",
+        },
+        {
+            "name": "NTFS", "fstype": "ntfs", "available": ntfs3 or ntfs3g,
+            "driver": "ntfs3 kernel driver" if ntfs3 else ("ntfs-3g" if ntfs3g else ""),
+            "note": "" if (ntfs3 or ntfs3g)
+                    else "Install ntfs-3g or use a kernel with the ntfs3 driver to mount NTFS drives.",
+        },
+    ]
+    return rows
+
+
+_HEALTH_TTL = 600.0
+_health_cache: dict[str, tuple[float, dict]] = {}
+
+
+def drive_health(settings: Settings, volume: Volume, *, cache: bool = True) -> dict:
+    """Read-only drive health. Returns an honest 'not supported' answer too.
+
+    SMART is not available on every USB bridge; when smartctl cannot read the
+    drive the result says so with the reason instead of inventing a status.
+    """
+    unavailable = {
+        "supported": False, "passed": None, "source": "none",
+        "summary": "Drive health is not available on this host.",
+        "temperature_c": None, "power_on_hours": None, "faults": [], "checked": False,
+    }
+    if volume.demo or volume.system or not volume.stable_id:
+        return unavailable
+    if not settings.is_linux or not platform_info.helper_available():
+        return {**unavailable, "summary": "The privileged helper is not available, so health cannot be read."}
+    key = volume.stable_id
+    cached = _health_cache.get(key)
+    if cache and cached and time.time() - cached[0] < _HEALTH_TTL:
+        return copy.deepcopy(cached[1])
+    reply = _helper_call(
+        settings,
+        {"action": "storage.health", "params": {"device": volume.device}},
+        timeout=25.0,
+    )
+    if not reply.get("ok"):
+        error = reply.get("error") or {}
+        result = {
+            **unavailable, "checked": True, "source": "smartctl",
+            "summary": error.get("message") or "Drive health could not be read.",
+            "reason": error.get("message") or "",
+        }
+    else:
+        raw = reply.get("result") or {}
+        result = {
+            "supported": bool(raw.get("supported")),
+            "passed": raw.get("passed"),
+            "source": "smartctl",
+            "summary": raw.get("summary") or raw.get("reason") or "SMART status is not available for this drive.",
+            "reason": raw.get("reason") or "",
+            "temperature_c": raw.get("temperature_c"),
+            "power_on_hours": raw.get("power_on_hours"),
+            "faults": raw.get("faults") or [],
+            "device": raw.get("device") or volume.device,
+            "checked": True,
+            "checked_at": db.utcnow(),
+        }
+    _health_cache[key] = (time.time(), copy.deepcopy(result))
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1745,7 +2107,8 @@ def _auto_approve_for_vault(settings: Settings, volume: Volume, actor: str = "sy
         conn.execute(
             "INSERT INTO volumes(stable_id, label, role, approved, auto_mount, read_only, "
             "first_seen, last_seen) VALUES (?,?,?,?,?,?,?,?) "
-            "ON CONFLICT(stable_id) DO UPDATE SET approved=1, auto_mount=1, read_only=0, "
+            "ON CONFLICT(stable_id) DO UPDATE SET approved=1, "
+            "auto_mount=CASE WHEN volumes.auto_mount_choice = 0 THEN 0 ELSE 1 END, "
             "last_seen=excluded.last_seen",
             (volume.stable_id, volume.label_override, "general", 1, 1, 0, stamp, stamp),
         )
@@ -1806,6 +2169,9 @@ class AutoMounter:
         settings = self._settings
         if not settings.is_linux or not platform_info.helper_available():
             return []
+        prefs = storage_settings(settings)
+        if not prefs["automount_enabled"]:
+            return []
         try:
             volumes = discover(settings, fresh=True)
         except StorageError:
@@ -1824,6 +2190,9 @@ class AutoMounter:
             stable_id = volume.stable_id
             if stable_id in _manual_unmounts:
                 # The owner pressed Unmount or Eject; leave the drive alone.
+                continue
+            if volume.auto_mount_choice is False:
+                # The owner turned off auto-mount for this exact drive.
                 continue
             if not volume.approved:
                 _auto_approve_for_vault(settings, volume)
@@ -1852,6 +2221,7 @@ class AutoMounter:
                     access = probe_access(fresh, cache=False)
                     if (
                         access.get("write") is False
+                        and prefs["auto_repair_enabled"]
                         and now - self._granted.get(stable_id, 0.0) >= self._grant_retry_after
                     ):
                         self._granted[stable_id] = now

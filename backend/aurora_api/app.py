@@ -24,6 +24,7 @@ from aurora_services import (
     platform_info,
     push,
     storage as storage_service,
+    storage_manager,
     updater,
 )
 
@@ -193,6 +194,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         auto_mounter = storage_service.AutoMounter(settings)
         auto_mounter.start()
         app.state.auto_mounter = auto_mounter
+        # Lightweight Storage Manager watcher: drive connect/disconnect events,
+        # fullness warnings and a periodic read-only check every five minutes.
+        monitor = storage_manager.StorageMonitor(settings)
+        monitor.start()
+        app.state.storage_monitor = monitor
         # Finds a Chronicle phone or service on the LAN by itself and keeps
         # trying while it is absent; the top bar and the Chronicle page read it.
         link = chronicle_link.ChronicleLink(settings)
@@ -223,6 +229,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             mdns.stop()
             link.stop()
             app.state.push.stop()
+            monitor.stop()
             auto_mounter.stop()
             collector.stop()
             runner.stop()
@@ -243,6 +250,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.metrics = None
     app.state.automation_runner = None
     app.state.auto_mounter = None
+    app.state.storage_monitor = None
     app.state.push = None
     app.state.chronicle_link = None
     app.state.chronicle_mdns = None

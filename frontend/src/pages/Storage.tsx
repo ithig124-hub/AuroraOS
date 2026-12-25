@@ -2,10 +2,10 @@ import { useMemo, useState } from "react";
 import { Icon } from "../components/Icon";
 import { Badge, Bar, Callout, Empty, Ring, Switch, useToast } from "../components/ui";
 import { api, ApiError, qs } from "../lib/api";
-import { bytes } from "../lib/format";
+import { bytes, dateTime } from "../lib/format";
 import { useApi } from "../lib/hooks";
 import { DuplicatesPanel, GrowthPanel } from "../components/StorageExtras";
-import type { FileInventory, Root, StorageSummary } from "../lib/types";
+import type { FileInventory, Root, StorageDiagnostics, StorageEvent, StorageSettings, StorageSummary } from "../lib/types";
 
 type Overview = StorageSummary & {
   platform: {
@@ -44,6 +44,9 @@ export function Storage() {
   const [scanning, setScanning] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const roots = useApi<{ items: Root[] }>("/files/roots");
+  const events = useApi<{ items: StorageEvent[] }>("/storage/events?limit=20", { poll: 30000 });
+  const [diagnostics, setDiagnostics] = useState<StorageDiagnostics | null>(null);
+  const [diagBusy, setDiagBusy] = useState(false);
   const [auditRoot, setAuditRoot] = useState("library");
   const [audit, setAudit] = useState<FileInventory | null>(null);
   const [auditBusy, setAuditBusy] = useState(false);
@@ -89,6 +92,34 @@ export function Storage() {
 
   // A plain reload can be served from the short discovery cache, so an explicit
   // rescan asks the API for a fresh kernel enumeration instead.
+  async function setSetting(name: keyof StorageSettings, value: boolean, success: string) {
+    await run(`setting:${name}`, "/storage/settings", { [name]: value }, success);
+  }
+
+  async function runDiagnostics() {
+    setDiagBusy(true);
+    try {
+      const result = await api<StorageDiagnostics>("/storage/diagnostics");
+      setDiagnostics(result);
+    } catch (err) {
+      toast("error", "Diagnostics did not finish", err instanceof ApiError ? err.message : "Unexpected error.");
+    } finally {
+      setDiagBusy(false);
+    }
+  }
+
+  async function backupConfig() {
+    setBusy("backup-config");
+    try {
+      const result = await api<{ path: string }>("/storage/config/backup", { method: "POST" });
+      toast("success", "Storage configuration backed up", result.path);
+    } catch (err) {
+      toast("error", "Backup did not complete", err instanceof ApiError ? err.message : "Unexpected error.");
+    } finally {
+      setBusy(null);
+    }
+  }
+
   async function rescan() {
     setScanning(true);
     try {
@@ -109,12 +140,13 @@ export function Storage() {
       <div className="page-head">
         <div>
           <p className="eyebrow">System</p>
-          <h1>Storage</h1>
+          <h1>Storage Manager</h1>
           <p>
-            Plug in a USB drive or SD card: Aurora finds it and mounts it by itself. If the computer desktop
-            already mounted the drive (for example in the media folder), it appears here too: tap Use for
-            Aurora Library to make it the Vault and the Library. Internal disks never appear here, and
-            Aurora never formats, repartitions or erases storage.
+            Plug in a USB drive or SD card: Aurora finds it and mounts it by itself, remembers each drive by its
+            UUID and keeps the same mount path across reboots. If the computer desktop already mounted the drive
+            (for example in the media folder), it appears here too: tap Use for Aurora Library to make it the
+            Vault and the Library. Internal disks never appear here, and Aurora never formats, repartitions or
+            erases storage. When the external drive is missing, writes to the system disk are blocked.
           </p>
         </div>
         <div className="page-actions">
@@ -142,6 +174,62 @@ export function Storage() {
               These volumes are labelled demo data and never touch real devices. Set <span className="mono">AURORA_DEMO=0</span> for production.
             </Callout>
           ) : null}
+
+          <section className="glass panel">
+            <div className="card-head">
+              <div>
+                <div className="label">Storage Manager settings</div>
+                <h2 style={{ marginTop: 4 }}>Automatic behaviour</h2>
+              </div>
+              <button className="btn btn-sm" onClick={() => void backupConfig()} disabled={busy === "backup-config"}>
+                <Icon name={busy === "backup-config" ? "refresh" : "shield"} size={14} className={busy === "backup-config" ? "spin" : undefined} /> Back up configuration
+              </button>
+            </div>
+            <p className="tiny faint">
+              Changes are saved by drive identity and backed up to a small JSON file under backups/storage-config before
+              they are applied. The backup includes the saved drives and a copy of /etc/fstab.
+            </p>
+            <div className="grid grid-3">
+              <div className="stack" style={{ gap: 5 }}>
+                <span className="row" style={{ gap: 8 }}>
+                  <Switch
+                    checked={data.settings?.automount_enabled ?? true}
+                    disabled={busy === "setting:automount_enabled"}
+                    label="Mount plug-in drives automatically"
+                    onChange={(checked) => void setSetting("automount_enabled", checked, `Auto-mount is now ${checked ? "on" : "off"}`)}
+                  />
+                  <b style={{ fontWeight: 540 }}>Mount plug-in drives automatically</b>
+                </span>
+                <span className="tiny faint">When off, a connected drive waits until you press Mount. Manual mounts still work.</span>
+              </div>
+              <div className="stack" style={{ gap: 5 }}>
+                <span className="row" style={{ gap: 8 }}>
+                  <Switch
+                    checked={data.settings?.auto_repair_enabled ?? true}
+                    disabled={busy === "setting:auto_repair_enabled"}
+                    label="Repair drive permissions automatically"
+                    onChange={(checked) => void setSetting("auto_repair_enabled", checked, `Permission repair is now ${checked ? "on" : "off"}`)}
+                  />
+                  <b style={{ fontWeight: 540 }}>Repair drive permissions automatically</b>
+                </span>
+                <span className="tiny faint">Lets the helper give Aurora ownership of a mounted drive it cannot write to. Never uses chmod 777.</span>
+              </div>
+              <div className="stack" style={{ gap: 5 }}>
+                <span className="row" style={{ gap: 8 }}>
+                  <Switch
+                    checked={data.settings?.allow_local_writes ?? false}
+                    disabled={busy === "setting:allow_local_writes"}
+                    label="Allow writes to system storage"
+                    onChange={(checked) => void setSetting("allow_local_writes", checked, `Writes to system storage are now ${checked ? "allowed" : "blocked"}`)}
+                  />
+                  <b style={{ fontWeight: 540 }}>Allow writes to system storage</b>
+                </span>
+                <span className="tiny faint">
+                  Off by default. While off, the Vault refuses writes if the external drive is missing instead of saving to the Orange Pi system disk.
+                </span>
+              </div>
+            </div>
+          </section>
 
           <section className="grid grid-3">
             <div className="glass panel">
@@ -259,6 +347,24 @@ export function Storage() {
                       <div><span>Mounted at</span><b title={volume.mountpoint ?? ""}>{volume.mountpoint ?? "not mounted"}</b></div>
                     </div>
 
+                    {volume.health ? (
+                      <div className="stack" style={{ gap: 3 }}>
+                        <span className="row wrap" style={{ gap: 6 }}>
+                          <Badge tone={volume.health.supported ? (volume.health.passed === false ? "danger" : "ok") : "neutral"} dot>
+                            {volume.health.supported
+                              ? (volume.health.passed === false ? "Drive health: failing" : "Drive health: good")
+                              : "Drive health: not available"}
+                          </Badge>
+                          {volume.health.temperature_c != null ? <span className="tiny faint">{volume.health.temperature_c} °C</span> : null}
+                          {volume.health.power_on_hours != null ? <span className="tiny faint">{volume.health.power_on_hours} h on</span> : null}
+                        </span>
+                        <span className="tiny faint">{volume.health.summary}</span>
+                        {volume.health.faults?.length ? (
+                          <span className="tiny" style={{ color: "var(--warn)" }}>{volume.health.faults.join(" · ")}</span>
+                        ) : null}
+                      </div>
+                    ) : null}
+
                     {volume.warnings.length ? (
                       <div className="stack" style={{ gap: 4 }}>
                         {volume.warnings.map((warning) => (
@@ -323,6 +429,22 @@ export function Storage() {
                       {!mounted && !volume.capabilities?.mount && volume.capabilities?.reason ? (
                         <span className="tiny faint">{volume.capabilities.reason}</span>
                       ) : null}
+                      {!volume.system ? (
+                        <span className="row" style={{ gap: 6 }} title="Mount this exact drive automatically when it is plugged in">
+                          <Switch
+                            checked={volume.auto_mount_choice !== false}
+                            disabled={busy === `automount:${volume.stable_id}`}
+                            label="Auto-mount this drive"
+                            onChange={(checked) => void run(
+                              `automount:${volume.stable_id}`,
+                              `/storage/volumes/${encodeURIComponent(volume.stable_id)}/auto-mount`,
+                              { auto_mount: checked },
+                              `${volume.display_name} auto-mount is now ${checked ? "on" : "off"}`,
+                            )}
+                          />
+                          <span className="tiny">Auto-mount</span>
+                        </span>
+                      ) : null}
                       {mounted ? (
                         <span
                           className="row"
@@ -371,6 +493,97 @@ export function Storage() {
               })}
             </section>
           )}
+
+          <section className="glass panel">
+            <div className="card-head">
+              <div>
+                <div className="label">Diagnostics</div>
+                <h2 style={{ marginTop: 4 }}>Check the storage stack</h2>
+              </div>
+              <button className="btn btn-sm" onClick={() => void runDiagnostics()} disabled={diagBusy}>
+                <Icon name={diagBusy ? "refresh" : "search"} size={14} className={diagBusy ? "spin" : undefined} /> {diagBusy ? "Checking…" : "Run diagnostics"}
+              </button>
+            </div>
+            <p className="tiny faint">
+              Read-only checks of the helper, mount root, filesystem drivers, the expected external drive and every
+              connected drive. Each warning comes with a repair recommendation. No drive is changed.
+            </p>
+            {diagnostics ? (
+              <div className="stack" style={{ gap: 10 }}>
+                <div className="row wrap" style={{ gap: 8 }}>
+                  <Badge tone={diagnostics.ok ? "ok" : "warn"}>{diagnostics.ok ? "No blocking errors" : "Needs attention"}</Badge>
+                  <span className="tiny faint">checked {dateTime(diagnostics.ts)}</span>
+                  {diagnostics.recommendations.length ? <Badge tone="warn">{diagnostics.recommendations.length} recommendation{diagnostics.recommendations.length === 1 ? "" : "s"}</Badge> : null}
+                </div>
+                <div className="list">
+                  {diagnostics.checks.map((check) => (
+                    <div className="list-item" key={check.id}>
+                      <span className="ico"><Icon name={check.status === "ok" ? "check" : check.status === "info" ? "info" : "alert"} size={15} /></span>
+                      <div className="meta grow">
+                        <strong style={{ fontWeight: 540 }}>{check.label}</strong>
+                        <span>{check.message}</span>
+                        {check.recommendation ? <span className="tiny" style={{ color: "var(--warn)" }}>Fix: {check.recommendation}</span> : null}
+                      </div>
+                      <Badge tone={check.status === "ok" ? "ok" : check.status === "info" ? "info" : check.status === "error" ? "danger" : "warn"}>{check.status}</Badge>
+                    </div>
+                  ))}
+                </div>
+                {diagnostics.samba ? <span className="tiny faint">Samba: {diagnostics.samba.note} {diagnostics.samba.shares_on_mount_root.length ? `Shares on Aurora mounts: ${diagnostics.samba.shares_on_mount_root.join(", ")}.` : ""}</span> : null}
+                {diagnostics.kernel_logs.lines.length ? (
+                  <details>
+                    <summary className="tiny" style={{ cursor: "pointer" }}>Recent kernel log lines ({diagnostics.kernel_logs.lines.length})</summary>
+                    <pre className="tiny mono" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", marginTop: 8 }}>{diagnostics.kernel_logs.lines.join("\n")}</pre>
+                  </details>
+                ) : diagnostics.kernel_logs.reason ? (
+                  <span className="tiny faint">Kernel log: {diagnostics.kernel_logs.reason}</span>
+                ) : null}
+                {diagnostics.config_backups.length ? (
+                  <div className="stack" style={{ gap: 3 }}>
+                    <span className="label">Configuration backups</span>
+                    {diagnostics.config_backups.slice(0, 3).map((item) => (
+                      <span key={item.name} className="tiny faint mono">{item.name} · {dateTime(item.modified)}</span>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            ) : !diagBusy ? (
+              <Empty icon="shield" title="No diagnostics run yet">
+                Run diagnostics to check the helper, mount root, filesystem drivers and every connected drive.
+              </Empty>
+            ) : null}
+          </section>
+
+          <section className="glass panel">
+            <div className="card-head">
+              <div>
+                <div className="label">Event log</div>
+                <h2 style={{ marginTop: 4 }}>Recent storage events</h2>
+              </div>
+              <Badge tone="info">{events.data?.items.length ?? 0} shown</Badge>
+            </div>
+            <p className="tiny faint">
+              Drives connecting and disconnecting, lost mounts, permission problems, low space, settings changes and
+              storage checks. Important events also appear in Notifications.
+            </p>
+            {events.data?.items.length ? (
+              <div className="list">
+                {events.data.items.map((item) => (
+                  <div className="list-item" key={item.id}>
+                    <span className="ico"><Icon name={item.kind === "disconnected" || item.kind === "mount_lost" ? "alert" : item.kind === "check" ? "shield" : "drive"} size={15} /></span>
+                    <div className="meta grow">
+                      <strong style={{ fontWeight: 540 }}>{item.message}</strong>
+                      <span>{dateTime(item.ts)}{item.detail ? ` · ${item.detail}` : ""}</span>
+                    </div>
+                    <Badge tone={item.severity === "error" ? "danger" : item.severity === "warning" ? "warn" : item.severity === "success" ? "ok" : "neutral"}>{item.kind}</Badge>
+                  </div>
+                ))}
+              </div>
+            ) : !events.loading ? (
+              <Empty icon="clock" title="No storage events yet">
+                Plug in a drive or run diagnostics to see storage activity here.
+              </Empty>
+            ) : null}
+          </section>
 
           <section className="glass panel">
             <div className="card-head"><div className="label">Device details</div><Badge tone="info">Read-only discovery</Badge></div>

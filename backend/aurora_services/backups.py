@@ -263,8 +263,10 @@ def run_restore(ctx: jobs.JobContext) -> dict:
     if sha256_file(Path(backup["archive_path"])) != backup["archive_sha256"]:
         raise BackupError("integrity_failed", "The archive checksum does not match; restore aborted.", 409)
     dest_root = files.get_root(ctx.settings, payload["root_id"])
-    if dest_root.read_only:
-        raise BackupError("read_only", "The restore destination is read-only.", 403)
+    try:
+        files.refuse_write(ctx.settings, dest_root)
+    except files.FileError as exc:
+        raise BackupError(exc.code, exc.message, exc.status) from None
     _, container = files.resolve(ctx.settings, dest_root.id, payload.get("destination", "Restores"), must_exist=False)
     container.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S")

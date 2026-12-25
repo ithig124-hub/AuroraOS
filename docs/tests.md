@@ -191,6 +191,16 @@ results. Those remain target-hardware acceptance work.
   is preapproved; manual invite pairing still works; the mDNS responder builds
   PTR/SRV/TXT/A records for `_aurora._tcp` and `_chronicle._tcp`, answers a real
   UDP query on loopback as an unprivileged process, and can be disabled.
+- 1.0.10: storage settings changes write a JSON configuration backup and a
+  `storage_events` row; diagnostics returns every check with a recommendation
+  for each warning; writes to the local library are refused with
+  `system_storage_blocked` while an external drive is expected, and allowed only
+  with the explicit setting; a volume write is refused with
+  `drive_not_mounted` when the kernel mount check fails; the monitor logs
+  connect, disconnect and low-space events once; per-drive and global
+  auto-mount switches are respected; drive health is read through the helper
+  and cached; the helper health/kernel-log actions are read-only and reject a
+  non-device path.
 - NTFS resolves to `ntfs3`, `ntfs-3g` or the kernel driver as available, and an
   unreadable `/proc/filesystems` is never used to guess a driver name.
 

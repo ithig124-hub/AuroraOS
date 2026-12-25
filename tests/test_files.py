@@ -11,6 +11,16 @@ from aurora_api.config import load_settings
 from aurora_services import files, paths, storage
 
 
+@pytest.fixture(autouse=True)
+def fake_kernel_mount_table(monkeypatch):
+    """Tests simulate mounted drives with temporary folders, not real mounts.
+
+    The write guard checks /proc/self/mountinfo on a real Linux host; tests
+    stand in for that check so the fake mount points behave like real mounts.
+    """
+    monkeypatch.setattr(storage, "verify_mounted", lambda settings, path: (True, ""))
+
+
 def test_upload_list_preview_and_download(admin):
     response = upload(admin, "hello.txt", b"hello aurora\nsecond line\n")
     assert response.status_code == 200

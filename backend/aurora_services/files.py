@@ -79,15 +79,48 @@ class Root:
         }
 
 
-def _refuse_if_unwritable(root: Root) -> None:
+def refuse_write(settings: Settings, root: Root) -> None:
     """Stop a write with the reason instead of a raw permission error.
 
     The service user is not root: whether a write works depends on the drive's
-    ownership, not on the interface's buttons. Saying which folder belongs to
-    whom is what turns "permission denied" into something a person can fix.
+    ownership, not on the interface's buttons. 1.0.10 also verifies the kernel
+    mount table before any write, and blocks writes to the system library while
+    an external drive is the expected Vault, so a disconnected drive can never
+    make a file land on the Orange Pi's system disk without the owner knowing.
     """
     if root.read_only:
         raise FileError("read_only", "This location is mounted read-only.", 403)
+    if root.kind == "volume":
+        stable_id = root.id[4:] if root.id.startswith("vol:") else ""
+        mounted = False
+        try:
+            mounted = any(
+                volume.stable_id == stable_id
+                and volume.mountpoint
+                and Path(volume.mountpoint) == Path(root.path)
+                for volume in storage.discover(settings)
+            )
+        except storage.StorageError:
+            mounted = False
+        ok, _source = storage.verify_mounted(settings, str(root.path))
+        if not mounted or not ok:
+            raise FileError(
+                "drive_not_mounted",
+                f"{root.name} is not mounted right now. Reconnect the drive and try again. "
+                "Aurora did not write anything.",
+                409,
+            )
+    if root.kind == "library":
+        expected = storage.expected_external_drive(settings)
+        prefs = storage.storage_settings(settings)
+        if expected.get("expected") and not prefs.get("allow_local_writes"):
+            raise FileError(
+                "system_storage_blocked",
+                f"Aurora uses the external drive {expected['label']} for the Vault. Writes to the "
+                "system disk are blocked so files cannot land there by mistake. Reconnect the "
+                "drive, or turn on 'Allow writes to system storage' in Storage settings.",
+                409,
+            )
     access = root.access or {}
     if access.get("write") is False:
         raise FileError(
@@ -95,6 +128,11 @@ def _refuse_if_unwritable(root: Root) -> None:
             access.get("reason") or f"Aurora cannot write to {root.name}.",
             403,
         )
+
+
+def _refuse_if_unwritable(settings: Settings, root: Root) -> None:
+    """Backward-compatible name used inside this module."""
+    refuse_write(settings, root)
 
 
 def preferred_drive_names(settings: Settings) -> list[str]:
@@ -902,7 +940,7 @@ def media_type(path: Path) -> str:
 
 def new_folder(settings: Settings, root_id: str, rel: str, name: str, actor: str) -> dict:
     root, parent = resolve(settings, root_id, rel, must_exist=True)
-    _refuse_if_unwritable(root)
+    _refuse_if_unwritable(settings, root)
     if not FILE_NAME_RE.match(name or ""):
         raise FileError("invalid_name", "Folder names cannot contain slashes.")
     target = paths.safe_path(parent, name, exempt=root.path)
@@ -915,7 +953,7 @@ def new_folder(settings: Settings, root_id: str, rel: str, name: str, actor: str
 
 def rename(settings: Settings, root_id: str, rel: str, new_name: str, actor: str) -> dict:
     root, target = resolve(settings, root_id, rel, must_exist=True)
-    _refuse_if_unwritable(root)
+    _refuse_if_unwritable(settings, root)
     if target == root.path:
         raise FileError("invalid_operation", "The root itself cannot be renamed.")
     if not FILE_NAME_RE.match(new_name or "") or new_name in {".", ".."}:
@@ -932,7 +970,7 @@ def delete(
     settings: Settings, root_id: str, rels: list[str], actor: str, *, permanent: bool = False
 ) -> dict:
     root = get_root(settings, root_id)
-    _refuse_if_unwritable(root)
+    _refuse_if_unwritable(settings, root)
     if not rels:
         raise FileError("invalid_request", "Nothing selected.")
     moved, failed = [], []
@@ -1021,7 +1059,7 @@ def list_trash(settings: Settings, root_id: str) -> dict:
 
 def restore_trash(settings: Settings, root_id: str, item_ids: list[str], actor: str) -> dict:
     root = get_root(settings, root_id)
-    _refuse_if_unwritable(root)
+    _refuse_if_unwritable(settings, root)
     restored, failed = [], []
     for item_id in item_ids[:100]:
         if not re.match(r"^[a-f0-9]{10}$", item_id or ""):
@@ -1052,6 +1090,7 @@ def restore_trash(settings: Settings, root_id: str, item_ids: list[str], actor: 
 
 def empty_trash(settings: Settings, root_id: str, actor: str) -> dict:
     root = get_root(settings, root_id)
+    refuse_write(settings, root)
     items_dir = root.path / TRASH_DIR / "items"
     freed = 0
     removed = 0
@@ -1070,7 +1109,7 @@ def empty_trash(settings: Settings, root_id: str, actor: str) -> dict:
 
 def upload(settings: Settings, root_id: str, rel: str, filename: str, stream, actor: str) -> dict:
     root, parent = resolve(settings, root_id, rel, must_exist=True)
-    _refuse_if_unwritable(root)
+    _refuse_if_unwritable(settings, root)
     if not FILE_NAME_RE.match(filename or ""):
         raise FileError("invalid_name", "Invalid file name.")
     target = paths.safe_path(parent, filename, exempt=root.path)
@@ -1123,7 +1162,7 @@ def run_transfer(ctx: jobs.JobContext) -> dict:
     op = payload.get("op")
     source_root = get_root(ctx.settings, payload.get("root_id", ""))
     dest_root = get_root(ctx.settings, payload.get("dest_root_id", ""))
-    _refuse_if_unwritable(dest_root)
+    _refuse_if_unwritable(ctx.settings, dest_root)
     _, source = resolve(ctx.settings, source_root.id, payload.get("source", ""), must_exist=True)
     _, dest_parent = resolve(ctx.settings, dest_root.id, payload.get("destination", ""), must_exist=True)
     if not dest_parent.is_dir():

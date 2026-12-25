@@ -90,6 +90,70 @@ export type Volume = {
   access?: Partial<AccessInfo> | null;
   demo: boolean;
   is_library?: boolean;
+  mount_path?: string;
+  auto_mount_choice?: boolean | null;
+  health?: DriveHealth;
+};
+
+/** Read-only drive health. Unsupported USB bridges say so plainly. */
+export type DriveHealth = {
+  supported: boolean;
+  passed: boolean | null;
+  source: string;
+  summary: string;
+  reason?: string;
+  temperature_c?: number | null;
+  power_on_hours?: number | null;
+  faults?: string[];
+  checked?: boolean;
+  checked_at?: string;
+};
+
+export type StorageSettings = {
+  automount_enabled: boolean;
+  auto_repair_enabled: boolean;
+  allow_local_writes: boolean;
+};
+
+export type FilesystemSupport = {
+  name: string;
+  fstype: string;
+  available: boolean;
+  driver: string;
+  note: string;
+};
+
+export type StorageEvent = {
+  id: number;
+  ts: string;
+  stable_id: string;
+  kind: string;
+  severity: string;
+  message: string;
+  detail: string;
+};
+
+export type StorageCheck = {
+  id: string;
+  label: string;
+  status: "ok" | "info" | "warn" | "error" | string;
+  message: string;
+  recommendation: string;
+};
+
+export type StorageDiagnostics = {
+  ts: string;
+  ok: boolean;
+  checks: StorageCheck[];
+  recommendations: string[];
+  kernel_logs: { lines: string[]; source: string; reason?: string; total?: number };
+  filesystem_support: FilesystemSupport[];
+  config_backups: { name: string; path: string; size: number; modified: string }[];
+  settings: StorageSettings;
+  expected_drive: { expected: boolean; stable_id: string; label: string; reason: string };
+  samba?: { service: string; active: boolean; shares_on_mount_root: string[]; note: string } | null;
+  mount_root: string;
+  data_dir: string;
 };
 
 export type StorageSummary = {
@@ -107,6 +171,10 @@ export type StorageSummary = {
   mount_supported: boolean;
   mount_reason: string;
   demo_mode: boolean;
+  settings?: StorageSettings;
+  support?: FilesystemSupport[];
+  expected_drive?: { expected: boolean; stable_id: string; label: string; reason: string };
+  monitor?: { running: boolean; interval_seconds: number; known_drives: number; last_check_at: string; last_ok: boolean | null; last_problems: string[] } | null;
   volumes: Volume[];
   discovery?: {
     count: number;

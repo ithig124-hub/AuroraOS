@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 from .. import db
 from ..deps import client_ip, require_write, require_user
 from ..errors import ApiError
-from aurora_services import growth, platform_info, storage
+from aurora_services import growth, platform_info, storage, storage_manager
 
 router = APIRouter(prefix="/storage", tags=["storage"])
 
@@ -31,6 +31,16 @@ class GrantRequest(BaseModel):
     recursive: bool = False
 
 
+class StorageSettingsRequest(BaseModel):
+    automount_enabled: bool | None = None
+    auto_repair_enabled: bool | None = None
+    allow_local_writes: bool | None = None
+
+
+class AutoMountRequest(BaseModel):
+    auto_mount: bool
+
+
 def _raise(exc: storage.StorageError):
     raise ApiError(exc.status, exc.code, exc.message)
 
@@ -44,6 +54,8 @@ def overview(request: Request, fresh: int = 0, current: dict = Depends(require_u
     except storage.StorageError as exc:
         raise ApiError(503, exc.code, exc.message) from None
     data["platform"] = platform_info.report()
+    monitor = getattr(request.app.state, "storage_monitor", None)
+    data["monitor"] = monitor.status() if monitor is not None else None
     data["policy"] = {
         "auto_mount_default": False,
         "destructive_operations": "disabled",
@@ -224,3 +236,77 @@ def policy(request: Request, current: dict = Depends(require_user)) -> dict:
         "platform": platform_info.report(),
         "client": client_ip(request),
     }
+
+
+@router.get("/events")
+def events(
+    request: Request,
+    limit: int = Query(50, ge=1, le=200),
+    current: dict = Depends(require_user),
+) -> dict:
+    """Recent Storage Manager events: connects, disconnects, checks, errors."""
+    settings = request.app.state.settings
+    return {"items": storage.list_events(settings, limit), "limit": limit}
+
+
+@router.get("/settings")
+def get_storage_settings(request: Request, current: dict = Depends(require_user)) -> dict:
+    return {"settings": storage.storage_settings(request.app.state.settings)}
+
+
+@router.post("/settings")
+def save_storage_settings(
+    payload: StorageSettingsRequest, request: Request, current: dict = Depends(require_write)
+) -> dict:
+    """Save auto-mount and write-safety choices. The old config is backed up first."""
+    changes = payload.model_dump(exclude_none=True)
+    try:
+        settings = storage.set_storage_settings(request.app.state.settings, changes, current["username"])
+    except storage.StorageError as exc:
+        _raise(exc)
+    return {"ok": True, "settings": settings}
+
+
+@router.post("/volumes/{stable_id:path}/auto-mount")
+def set_auto_mount(
+    stable_id: str, payload: AutoMountRequest, request: Request, current: dict = Depends(require_write)
+) -> dict:
+    """Turn auto-mount on or off for one exact drive (by stable UUID identity)."""
+    try:
+        volume = storage.set_auto_mount(
+            request.app.state.settings, stable_id, auto_mount=payload.auto_mount, actor=current["username"]
+        )
+    except storage.StorageError as exc:
+        _raise(exc)
+    return {"ok": True, "volume": volume}
+
+
+@router.post("/config/backup")
+def backup_config(request: Request, current: dict = Depends(require_write)) -> dict:
+    """Save the current drive configuration before any manual repair."""
+    try:
+        saved = storage.backup_storage_config(
+            request.app.state.settings, current["username"], reason="manual backup"
+        )
+    except OSError as exc:
+        raise ApiError(409, "backup_failed", f"The configuration backup could not be written: {exc}") from None
+    return {"ok": True, **saved}
+
+
+@router.get("/diagnostics")
+def diagnostics(request: Request, current: dict = Depends(require_user)) -> dict:
+    """Read-only diagnostics: checks, clear advice, health and recent kernel lines."""
+    return storage_manager.diagnose(request.app.state.settings, actor=current["username"])
+
+
+@router.post("/check")
+def run_check(request: Request, current: dict = Depends(require_write)) -> dict:
+    """Run the lightweight storage check now and return its result."""
+    report = storage_manager.run_check(request.app.state.settings, actor=current["username"])
+    storage.log_event(
+        request.app.state.settings, "check",
+        "Manual storage check completed",
+        severity="info" if report["ok"] else "warning",
+        detail=f"{len(report['checks'])} checks, {len(report['recommendations'])} recommendations",
+    )
+    return {"ok": True, **report}

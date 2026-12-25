@@ -281,6 +281,18 @@ If you write your own fstab or systemd mount unit for a drive, use `nofail` and
 a UUID. Aurora lists the drive as `mounted` and uses it where it is; it does
 not unmount or move a mount it did not create from the Storage page.
 
+### Storage Manager repair (1.0.10)
+
+Read `README.md` → **Storage repair guide (1.0.10)** first. Run the read-only Phase 1 block (`scripts/pi_storage_diagnose.sh`) on the Pi and read the output before any repair. To back up and repair safely:
+
+```bash
+cd aurora-1.0.10
+sudo bash deploy/storage-repair.sh check    # read-only inspection, changes nothing
+sudo bash deploy/storage-repair.sh repair   # asks YES, backs up /etc/fstab + aurora.db first
+```
+
+`repair` fixes only mount-root ownership (`aurora:aurora`, mode 0750), restarts `aurora-helper`, and writes and removes one hidden test file as user `aurora`. It never formats, erases, repairs a filesystem, force-unmounts or uses `chmod 777`. In the web UI, **Storage Manager → Run diagnostics** gives the same checks with a **Fix:** line for each warning. The settings `automount_enabled`, `auto_repair_enabled` and `allow_local_writes` are in **Storage Manager → Automatic behaviour**; every change is backed up under `/var/lib/aurora/backups/storage-config/`. While `allow_local_writes` is off (default), Vault writes are refused if the expected external drive is missing, so files never silently land on the Orange Pi system disk.
+
 ## LAN exposure and firewall
 
 The systemd unit sets `AURORA_BIND=0.0.0.0` so other devices can reach Aurora.
@@ -332,7 +344,7 @@ renames the sidebar wordmark and browser tab, not the address.
 
 ## Chronicle phone pairing (1.0.9)
 
-1. On the Pi, update to 1.0.9 from **Settings → Update Centre → Check for updates → Install** in the Aurora browser page. That replaces `backend`, `migrations`, `frontend/dist` and `VERSION` as the `aurora` user; the helper and systemd units are unchanged since 1.0.6. The 012 migration runs by itself at startup. If Update Centre reports a problem, unzip the ZIP and run `sudo bash deploy/update.sh` from `aurora-1.0.9`.
+1. On the Pi, update to 1.0.10 from **Settings → Update Centre → Check for updates → Install** in the Aurora browser page. That replaces `backend`, `migrations`, `frontend/dist` and `VERSION` as the `aurora` user; then run `sudo bash deploy/update.sh` once from the unzipped `aurora-1.0.10` folder so the helper gets the read-only health and kernel-log checks. Both systemd units are unchanged since 1.0.6. The 012 and 013 migrations run by themselves at startup. If Update Centre reports a problem, unzip the ZIP and run `sudo bash deploy/update.sh` from `aurora-1.0.10`.
 2. Install **Chronicle 1.3.0** on the phone. Do not use the 25 Dec 2026 1.2.0 build: it has `usesCleartextTraffic=false` and no auto-pairing, so Android blocks plain `http://` to the Pi.
 3. Put the phone and the Pi on the same Wi-Fi. Open **Aurora → Chronicle** and open Chronicle on the phone. The phone asks Aurora to pair; the request appears on the Aurora page with the phone name or IP and an **Accept phone** button.
 4. Tap **Accept phone** on Aurora, then tap **Connect** in Chronicle. The phone pairs with no typed code, saves its token, and shows as connected in Aurora. Next time it opens, it reconnects with its saved token and no second Accept.
@@ -459,7 +471,7 @@ other two causes before anything is replaced:
   `ProtectControlGroups=`. The drop-in restores the private mount namespace the
   shipped unit avoids, and the unit file itself still looks correct.
 
-For 1.0.9 (from 1.0.6, 1.0.7 or 1.0.8) you can also use **Settings → Update Centre → Check for updates → Install** in the browser; it replaces the same app files (`backend`, `migrations`, `frontend/dist`, `VERSION`) as the `aurora` user and restarts the API. Use the manual command below when Update Centre reports a problem or the Pi is still on 1.0.5 or older.
+For 1.0.10 (from 1.0.6, 1.0.7, 1.0.8 or 1.0.9) you can also use **Settings → Update Centre → Check for updates → Install** in the browser; it replaces the same app files (`backend`, `migrations`, `frontend/dist`, `VERSION`) as the `aurora` user and restarts the API. 1.0.10 adds two read-only helper checks (drive health and kernel log), so run `sudo bash deploy/update.sh` once from the unzipped `aurora-1.0.10` folder after Update Centre to install the updated helper. Use the manual command below when Update Centre reports a problem or the Pi is still on 1.0.5 or older.
 
 `sudo ./deploy/update.sh` refuses to install with a stale frontend build or a
 sandboxing drop-in, checks that the backend still imports before restarting
