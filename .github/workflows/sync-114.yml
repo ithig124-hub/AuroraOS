@@ -1,0 +1,64 @@
+name: Sync 1.0.14
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Download and verify ZIP
+        run: |
+          set -euo pipefail
+          curl -fsSL -A "Mozilla/5.0" -e "https://qu.ax/3xI6R" "https://qu.ax/x/3xI6R.zip" -o "$RUNNER_TEMP/ODYSSEY-AuroraOS-1.0.14.zip"
+          echo "824d125cf3bf6f780e3668de860283cef5f730f215a75746ced37145f29343c1  $RUNNER_TEMP/ODYSSEY-AuroraOS-1.0.14.zip" | sha256sum -c -
+          rm -rf "$RUNNER_TEMP/u" && mkdir -p "$RUNNER_TEMP/u"
+          unzip -q "$RUNNER_TEMP/ODYSSEY-AuroraOS-1.0.14.zip" -d "$RUNNER_TEMP/u"
+          test "$(cat "$RUNNER_TEMP/u/aurora-1.0.14/VERSION")" = "1.0.14"
+          bash -n "$RUNNER_TEMP/u/aurora-1.0.14/deploy/update.sh"
+          bash -n "$RUNNER_TEMP/u/aurora-1.0.14/deploy/aurora-update.sh"
+      - name: Copy into repo and commit
+        run: |
+          set -euo pipefail
+          rsync -a --delete --exclude='.git' --exclude='.github' --exclude='.gitignore' "$RUNNER_TEMP/u/aurora-1.0.14/" ./
+          rm -f .github/workflows/sync-114.yml
+          git config user.name "Ithiel Dwumfour"
+          git config user.email "ithiel@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "ODYSSEY 1.0.14: full updates through Update Centre and aurora-update"
+            git push origin HEAD:main
+          fi
+          echo "NEW_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+      - name: Create release and upload asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/notes.md" <<'EOF'
+          ODYSSEY AuroraOS 1.0.14 makes updates complete without manual copying or unzipping.
+
+          Download **ODYSSEY-AuroraOS-1.0.14.zip** below, or from Google Drive: https://drive.google.com/file/d/1EsGEzFXFQUFPY9Q5WQR_9vQ9y5vv_U3d/view
+
+          - Update Centre now replaces the privileged helper, both systemd units, deploy scripts, narrow sudo rules and update commands as well as the app files. The helper validates the staged release, runs the new helper self-test and bash -n checks, backs up the old files under /var/lib/aurora-privileged, applies them as root and reloads systemd. Errors are reported clearly. If applying them or starting the new helper fails, the old helper and units are restored automatically; the watchdog rolls them back with the app files if the new version does not answer.
+          - New terminal one-shot updater /usr/local/bin/aurora-update (from deploy/aurora-update.sh): sudo aurora-update reads the latest GitHub release, verifies the SHA-256 digest, unpacks it and runs the full deploy/update.sh. No manual copy or unzip. Options: --check and --dry-run.
+          - deploy/update.sh and deploy/install.sh install aurora-update, /usr/local/sbin/aurora-privileged-rollback and /opt/aurora/deploy, and write sudo rules for restarting aurora-api, restarting aurora-helper and restoring a privileged backup.
+          - Settings -> Update Centre shows a clear warning and the fix command when the installed helper is too old, and refuses a half update.
+          - Chronicle is unchanged at 1.2.4. All 1.0.13 Storage and Chronicle drive fixes stay.
+
+          On 1.0.13 or older, install 1.0.14 once from the terminal because the old helper cannot replace itself:
+
+              curl -fsSL https://raw.githubusercontent.com/ithig124-hub/AuroraOS/v1.0.14/deploy/aurora-update.sh -o /tmp/aurora-update
+              sudo bash /tmp/aurora-update
+
+          After that, update with sudo aurora-update, or with Settings -> Update Centre -> Update now. From the ZIP: bash deploy/update.sh --check then sudo bash deploy/update.sh.
+
+          Check: curl -s http://homecloud.local:8788/api/health must show "version":"1.0.14".
+
+          SHA-256: 824d125cf3bf6f780e3668de860283cef5f730f215a75746ced37145f29343c1
+          EOF
+          gh release create v1.0.14 --repo ithig124-hub/AuroraOS --target "$NEW_SHA" --title "ODYSSEY AuroraOS 1.0.14 - Full updates through Update Centre and aurora-update" --notes-file "$RUNNER_TEMP/notes.md" --latest
+          gh release upload v1.0.14 "$RUNNER_TEMP/ODYSSEY-AuroraOS-1.0.14.zip" --repo ithig124-hub/AuroraOS --clobber
