@@ -1,0 +1,72 @@
+name: Sync 1.0.11
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Download and verify ZIP
+        run: |
+          set -euo pipefail
+          curl -fsSL -A "Mozilla/5.0" "https://tmpfiles.org/dl/1798259874.08dd04dc2d7d46b0/w6AvqfpD5MfD/odyssey-auroraos-1.0.11.zip" -o "$RUNNER_TEMP/ODYSSEY-AuroraOS-1.0.11.zip"
+          echo "ede0bb3ea70505e23f5665946faf595d1db303ca2bedf684de3eda24b847dc93  $RUNNER_TEMP/ODYSSEY-AuroraOS-1.0.11.zip" | sha256sum -c -
+          rm -rf "$RUNNER_TEMP/unzip"
+          mkdir -p "$RUNNER_TEMP/unzip"
+          unzip -q "$RUNNER_TEMP/ODYSSEY-AuroraOS-1.0.11.zip" -d "$RUNNER_TEMP/unzip"
+          test "$(cat "$RUNNER_TEMP/unzip/aurora-1.0.11/VERSION")" = "1.0.11"
+      - name: Copy into repo and commit
+        run: |
+          set -euo pipefail
+          rsync -a --delete --exclude='.git' --exclude='.github' --exclude='.gitignore' "$RUNNER_TEMP/unzip/aurora-1.0.11/" ./
+          rm -f .github/workflows/sync-111.yml
+          git config user.name "Ithiel Dwumfour"
+          git config user.email "ithiel@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "ODYSSEY 1.0.11: Chronicle LAN auto-approval, pair logging, discovery health"
+            git push origin HEAD:main
+          fi
+          echo "NEW_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "ZIP=$RUNNER_TEMP/ODYSSEY-AuroraOS-1.0.11.zip" >> "$GITHUB_ENV"
+      - name: Create release and upload asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/notes.md" <<'EOF'
+          ODYSSEY AuroraOS 1.0.11 fixes Chronicle pairing on the home LAN. Download **ODYSSEY-AuroraOS-1.0.11.zip** below, or from Google Drive: https://drive.google.com/file/d/1vkhEtMniQ1LF1rAPK_wHNFTIosZqrc0L/view
+
+          ## Why Chronicle could not connect
+          - AuroraOS 1.0.9 changed phone pairing: a phone's `/pair-request` stayed "waiting for Accept phone" until the owner tapped **Accept phone** on the Aurora page. The Chronicle 1.2.0 one-tap Connect and the 1.2.2 auto-pair send the request token to `/devices/pair` straight away, so Aurora answered `409 pair_request_pending` and the phone showed a connection error.
+          - Separately, the 1.2.0 build live on `odyssey-apk.surge.sh` has `usesCleartextTraffic=false`; Android blocks plain `http://` to the Pi on that build before any network call. The server cannot bypass that block. Install Chronicle 1.2.1, 1.2.2 or 1.3.0. 1.2.1 (cleartext fix plus auto-connect) works with 1.0.11; 1.2.2 adds Wi-Fi discovery and auto-pair.
+
+          ## What changed in 1.0.11
+          - With `AURORA_CHRONICLE_PAIR_CODE` unset, a phone's pair request on the home LAN is auto-approved (`approved: true`, `requiresApproval: false`) and `POST /devices/pair` with its `requestId` + `pairToken` connects at once. Pending requests left from 1.0.9 or 1.0.10 are auto-approved on the next valid pair attempt. With a pairing code set, **Accept phone** and the code are still required.
+          - `GET /api/chronicle/v1/health` returns a stable discovery block: `apiBase`, `port`, `urls` (raw LAN IP first, then `<hostname>.local` and `homecloud.local`), `hostnames`, `pairing` (`required`, `mode`, `inviteHint`). `/status` lists `homecloud.local` too. All routes are unchanged.
+          - Every pair attempt is logged as `chronicle.pair` lines with caller IP, label, platform, app version and result; invite codes, pair tokens and device tokens are never logged. Malformed pair bodies (422) are logged too.
+          - Chronicle page copy matches automatic LAN accept. No migration, no helper change, no systemd unit change since 1.0.10. Storage Manager, USB vault and updates are unchanged.
+          - Chronicle app 1.2.2 (versionCode 6, APK in the Drive folder) adds `_aurora._tcp` / `_chronicle._tcp` discovery, pair-request and request-token pair, and auto-pair on LAN to the 1.2.1 auto-connect build. Chronicle 1.2.1 also works with this server.
+
+          ## Install on the Pi (from 1.0.10, 1.0.9 or 1.0.8)
+          One step from your clone:
+
+              cd /home/ithiel/auroraos && git pull && sudo bash deploy/update.sh
+
+          Or **Settings -> Update Centre -> Check for updates -> Install**, then reload with Ctrl+Shift+R. If you are on 1.0.8 or 1.0.9, the update script installs the 1.0.10 helper checks too.
+
+          ## Check
+          - `curl -s http://homecloud.local:8788/api/health` must show `"version":"1.0.11"`.
+          - `curl -s http://homecloud.local:8788/api/chronicle/v1/health` must show `"pairing":{"required":false,"mode":"lan",...}` and `urls` with the raw IP and `homecloud.local`.
+          - `curl -s http://homecloud.local:8788/api/chronicle/v1/status` must show `connected: true` after the phone connects.
+          - `sudo journalctl -u aurora-api -n 80 --no-pager | grep chronicle.pair` shows `chronicle.pair attempt` and `chronicle.pair ok` for the phone.
+          - On the phone install Chronicle 1.2.2, keep it on the same Wi-Fi, open Aurora -> Chronicle, then open Chronicle. It connects without a tap. If it still fails, send the health/status output and the `chronicle.pair` lines.
+
+          SHA-256: `ede0bb3ea70505e23f5665946faf595d1db303ca2bedf684de3eda24b847dc93`
+          EOF
+          gh release view v1.0.11 --repo ithig124-hub/AuroraOS >/dev/null 2>&1 || gh release create v1.0.11 --repo ithig124-hub/AuroraOS --target "$NEW_SHA" --title "ODYSSEY AuroraOS 1.0.11 - Chronicle LAN pairing fix" --notes-file "$RUNNER_TEMP/notes.md" --latest
+          gh release upload v1.0.11 "$ZIP" --repo ithig124-hub/AuroraOS --clobber
