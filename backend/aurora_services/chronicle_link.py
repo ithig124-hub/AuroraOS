@@ -437,7 +437,12 @@ def public_status(settings: Settings, state: dict) -> dict:
         mdns = f"{scheme}://{hostname}.local:{port}"
         if mdns not in urls:
             urls.append(mdns)
-    pairing_required = bool((os.environ.get("AURORA_CHRONICLE_PAIR_CODE") or "").strip())
+    # The setup script names the Pi homecloud, and the bundled mDNS responder
+    # publishes this alias too; show it so the phone can always use it.
+    homecloud = f"{scheme}://homecloud.local:{port}"
+    if homecloud not in urls:
+        urls.append(homecloud)
+    pairing_required = chronicle.pair_code_required()
     mdns_info = chronicle_mdns.advertiser_status()
     advertised_hosts = mdns_info.get("hostnames") or ([f"{hostname}.local"] if hostname else [])
     result = dict(state)

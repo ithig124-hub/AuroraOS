@@ -286,7 +286,7 @@ not unmount or move a mount it did not create from the Storage page.
 Read `README.md` → **Storage repair guide (1.0.10)** first. Run the read-only Phase 1 block (`scripts/pi_storage_diagnose.sh`) on the Pi and read the output before any repair. To back up and repair safely:
 
 ```bash
-cd aurora-1.0.10
+cd aurora-1.0.11
 sudo bash deploy/storage-repair.sh check    # read-only inspection, changes nothing
 sudo bash deploy/storage-repair.sh repair   # asks YES, backs up /etc/fstab + aurora.db first
 ```
@@ -342,13 +342,15 @@ If a device does not resolve `.local`, use the IP address or add a DNS entry on
 your router. The in-app **Settings → Account → Site name** is different: it
 renames the sidebar wordmark and browser tab, not the address.
 
-## Chronicle phone pairing (1.0.9)
+## Chronicle phone pairing (1.0.11)
 
-1. On the Pi, update to 1.0.10 from **Settings → Update Centre → Check for updates → Install** in the Aurora browser page. That replaces `backend`, `migrations`, `frontend/dist` and `VERSION` as the `aurora` user; then run `sudo bash deploy/update.sh` once from the unzipped `aurora-1.0.10` folder so the helper gets the read-only health and kernel-log checks. Both systemd units are unchanged since 1.0.6. The 012 and 013 migrations run by themselves at startup. If Update Centre reports a problem, unzip the ZIP and run `sudo bash deploy/update.sh` from `aurora-1.0.10`.
-2. Install **Chronicle 1.3.0** on the phone. Do not use the 25 Dec 2026 1.2.0 build: it has `usesCleartextTraffic=false` and no auto-pairing, so Android blocks plain `http://` to the Pi.
-3. Put the phone and the Pi on the same Wi-Fi. Open **Aurora → Chronicle** and open Chronicle on the phone. The phone asks Aurora to pair; the request appears on the Aurora page with the phone name or IP and an **Accept phone** button.
-4. Tap **Accept phone** on Aurora, then tap **Connect** in Chronicle. The phone pairs with no typed code, saves its token, and shows as connected in Aurora. Next time it opens, it reconnects with its saved token and no second Accept.
+1. On the Pi, update to 1.0.11 from **Settings → Update Centre → Check for updates → Install** in the Aurora browser page, or run `cd /home/ithiel/auroraos && git pull && sudo bash deploy/update.sh` from your clone. That replaces `backend`, `migrations`, `frontend/dist`, `VERSION` and restarts the API. 1.0.11 does not change the helper, the systemd units or the database schema, so no extra step is needed. If Update Centre reports a problem, unzip the ZIP and run `sudo bash deploy/update.sh` from `aurora-1.0.11`.
+2. Install **Chronicle 1.2.2** (`Chronicle-1.2.2-debug.apk` from the Drive folder) or 1.3.0 on the phone. Do not use the 25 Dec 2026 1.2.0 build: it has `usesCleartextTraffic=false`, so Android blocks plain `http://` to the Pi and Aurora cannot bypass that block from the server side.
+3. Put the phone and the Pi on the same Wi-Fi. Open **Aurora → Chronicle** and open Chronicle on the phone. The phone finds Aurora (`_aurora._tcp`, `_chronicle._tcp`, `http://homecloud.local:8788`) and asks Aurora to pair.
+4. With no pairing code, Aurora accepts the phone request at once and Chronicle connects without another tap. If `AURORA_CHRONICLE_PAIR_CODE` is set, tap **Accept phone** in Aurora and enter the code in Chronicle. The phone saves its token; next time it opens, resumes or reconnects to Wi-Fi it connects with that saved token and no second Accept.
 5. If discovery does not find the Pi, type the address from Aurora's Chronicle page (`http://homecloud.local:8788` or `http://<pi-ip>:8788`). Pairing by hand needs an invite code: type `aurora` unless `AURORA_CHRONICLE_PAIR_CODE` is set. **Forget** on the phone in Aurora revokes it.
+
+Every pair attempt appears in `/var/lib/aurora/logs/aurora.log` and `journalctl -u aurora-api` as a `chronicle.pair` line with the caller IP, app version and result. Invite codes and device tokens are never logged.
 
 Troubleshooting from a browser or a shell on the LAN:
 
@@ -471,7 +473,7 @@ other two causes before anything is replaced:
   `ProtectControlGroups=`. The drop-in restores the private mount namespace the
   shipped unit avoids, and the unit file itself still looks correct.
 
-For 1.0.10 (from 1.0.6, 1.0.7, 1.0.8 or 1.0.9) you can also use **Settings → Update Centre → Check for updates → Install** in the browser; it replaces the same app files (`backend`, `migrations`, `frontend/dist`, `VERSION`) as the `aurora` user and restarts the API. 1.0.10 adds two read-only helper checks (drive health and kernel log), so run `sudo bash deploy/update.sh` once from the unzipped `aurora-1.0.10` folder after Update Centre to install the updated helper. Use the manual command below when Update Centre reports a problem or the Pi is still on 1.0.5 or older.
+For 1.0.11 (from 1.0.6 to 1.0.10) you can also use **Settings → Update Centre → Check for updates → Install** in the browser; it replaces the same app files (`backend`, `migrations`, `frontend/dist`, `VERSION`) as the `aurora` user and restarts the API. 1.0.11 does not change the helper or the systemd units. If the Pi is still on 1.0.8 or 1.0.9, run `sudo bash deploy/update.sh` once from the unzipped `aurora-1.0.11` folder after Update Centre so the helper gets the read-only checks added in 1.0.10. Use the manual command below when Update Centre reports a problem or the Pi is still on 1.0.5 or older.
 
 `sudo ./deploy/update.sh` refuses to install with a stale frontend build or a
 sandboxing drop-in, checks that the backend still imports before restarting

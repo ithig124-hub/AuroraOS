@@ -175,8 +175,10 @@ export function Chronicle() {
     ? "A phone is connected. Nothing more to do."
     : incoming
       ? approved
-        ? "Accepted. Tap Connect in Chronicle on the phone to finish pairing."
-        : "A phone wants to pair. Tap Accept phone to allow it, then tap Connect in Chronicle on the phone."
+        ? codeRequired
+          ? "Accepted. Enter the pairing code in Chronicle on the phone, then tap Connect."
+          : "Accepted automatically on this home Wi-Fi. Open Chronicle on the phone and tap Connect. No code to type."
+        : "A phone wants to pair. Tap Accept phone to allow it, then enter the pairing code in Chronicle."
       : offered
         ? "Pair request ready. Open Chronicle on the phone and tap Connect. No code to type."
         : pairRequest?.reason === "declined"
@@ -306,7 +308,8 @@ export function Chronicle() {
             <li>
               <strong>Open Chronicle on the phone on the same Wi-Fi.</strong>
               <span>
-                The phone asks Aurora to pair. This page shows the request. Tap <b>Accept phone</b>, then tap
+                The phone asks Aurora to pair. On the home Wi-Fi Aurora accepts it at once unless a pairing code is
+                set; this page shows the request. Tap <b>Accept phone</b> only if the request is waiting, then tap
                 Connect in Chronicle. No code is typed.
               </span>
             </li>
@@ -362,7 +365,7 @@ export function Chronicle() {
             <div className="empty">
               <span className="icon"><Icon name="archive" size={20} /></span>
               <strong>No Chronicle phone paired yet</strong>
-              <p>Pair from the Chronicle app once. After you accept it, Aurora remembers the phone and connects to it by itself.</p>
+              <p>Pair from the Chronicle app once. After pairing, Aurora remembers the phone and connects to it by itself.</p>
             </div>
           ) : (
             <div className="chron-devices">
@@ -434,7 +437,8 @@ export function Chronicle() {
         Aurora serves the Chronicle routes at <code className="mono">/api/chronicle/v1</code> and announces{" "}
         <code className="mono">_chronicle._tcp</code> and <code className="mono">_aurora._tcp</code> on the local network as
         the Aurora service user, so discovery works after an Update Centre update too. Chronicle finds Aurora there,
-        asks for pairing, and this page shows the request with an Accept phone button. A remembered phone reconnects
+        asks for pairing, and Aurora accepts it at once on the home Wi-Fi unless a pairing code is set. This page
+        shows the request; Accept phone is only needed when a pairing code is set. A remembered phone reconnects
         with its saved token and needs no Accept again. The background loop checks every {data?.intervalSeconds ?? 8} seconds.
       </Callout>
     </div>

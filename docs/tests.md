@@ -201,6 +201,16 @@ results. Those remain target-hardware acceptance work.
   auto-mount switches are respected; drive health is read through the helper
   and cached; the helper health/kernel-log actions are read-only and reject a
   non-device path.
+- 1.0.11: a phone pair request with no pairing code configured is auto-approved
+  and pairs at once with its request token; an unapproved request left from an
+  older version is auto-approved on the next valid pair attempt on the LAN; with
+  `AURORA_CHRONICLE_PAIR_CODE` set the request still waits for owner Accept and
+  the code; every pair attempt logs `chronicle.pair attempt`, `ok` or `rejected`
+  with the caller IP and result, and never logs the invite code or device token;
+  `/health` reports the stable LAN URLs (raw IP and `homecloud.local`) and the
+  pairing mode. Chronicle 1.2.2 unit tests cover the discovery candidate list,
+  auto-pair only when approved or a saved code exists, and the pair-request and
+  pair-with-token HTTP bodies.
 - NTFS resolves to `ntfs3`, `ntfs-3g` or the kernel driver as available, and an
   unreadable `/proc/filesystems` is never used to guess a driver name.
 

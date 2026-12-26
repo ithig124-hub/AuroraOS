@@ -15,10 +15,12 @@ from __future__ import annotations
 import calendar
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
 import shutil
+import socket
 import time
 import uuid
 from pathlib import Path
@@ -48,6 +50,68 @@ THUMB_SIZE = (480, 480)
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 NAME_RE = re.compile(r"^[^/\\\x00]{1,255}$")
 FILTERS = {"", "image", "video", "folder", "file"}
+
+log = logging.getLogger("aurora.chronicle")
+
+
+def pair_code_required() -> bool:
+    """True when the owner set an invite code in the server environment."""
+    return bool((os.environ.get("AURORA_CHRONICLE_PAIR_CODE") or "").strip())
+
+
+def _lan_ipv4() -> list[str]:
+    """IPv4 addresses on the home LAN (no loopback, no link-local)."""
+    found: list[str] = []
+    try:
+        import psutil
+
+        for entries in psutil.net_if_addrs().values():
+            for entry in entries:
+                if entry.family != socket.AF_INET:
+                    continue
+                address = str(entry.address)
+                if address.startswith(("127.", "169.254.")):
+                    continue
+                if address not in found:
+                    found.append(address)
+    except Exception:  # noqa: BLE001 - discovery must not fail on a missing reading
+        pass
+    if not found:
+        try:
+            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+                address = str(info[4][0])
+                if not address.startswith(("127.", "169.254.")) and address not in found:
+                    found.append(address)
+        except OSError:
+            pass
+    return found
+
+
+def public_urls(settings: Settings) -> tuple[list[str], list[str]]:
+    """Stable LAN addresses the phone can use, raw IP first then .local names."""
+    scheme = "https" if settings.https else "http"
+    port = settings.bind_port
+    urls: list[str] = []
+    for ip in _lan_ipv4():
+        url = f"{scheme}://{ip}:{port}"
+        if url not in urls:
+            urls.append(url)
+    if not urls:
+        urls.append(f"{scheme}://127.0.0.1:{port}")
+    hostnames: list[str] = []
+    try:
+        host = (socket.gethostname() or "").split(".")[0].strip().lower()
+    except Exception:  # noqa: BLE001
+        host = ""
+    if host:
+        hostnames.append(f"{host}.local")
+    if "homecloud.local" not in hostnames:
+        hostnames.append("homecloud.local")
+    for name in hostnames:
+        url = f"{scheme}://{name}:{port}"
+        if url not in urls:
+            urls.append(url)
+    return urls, hostnames
 
 
 class ChronicleError(RuntimeError):
@@ -102,12 +166,30 @@ def _identity(settings: Settings) -> tuple[str, str]:
 
 def health(settings: Settings) -> dict:
     server_id, server_name = _identity(settings)
+    urls, hostnames = public_urls(settings)
+    code_required = pair_code_required()
     return {
         "status": "ok",
         "service": SERVICE_NAME,
         "apiVersion": API_VERSION,
         "serverId": server_id,
         "serverName": server_name,
+        # Stable discovery block: the app can read these without a token and
+        # without mDNS, so a phone on the LAN can always find the raw IP and
+        # the homecloud.local name.
+        "apiBase": "/api/chronicle/v1",
+        "port": settings.bind_port,
+        "urls": urls,
+        "hostnames": hostnames,
+        "pairing": {
+            "required": code_required,
+            "mode": "code" if code_required else "lan",
+            "inviteHint": (
+                "Enter the pairing code set on Aurora."
+                if code_required
+                else "Type any invite code, for example aurora."
+            ),
+        },
     }
 
 
@@ -246,6 +328,7 @@ def _empty_pair_request(reason: str = "none") -> dict:
         "approved": False,
         "approvedAt": None,
         "requiresApproval": False,
+        "codeRequired": pair_code_required(),
     }
 
 
@@ -275,7 +358,8 @@ def _pair_request_public(row: dict) -> dict:
         "requesterIp": str(row.get("requester_ip") or ""),
         "approved": bool(approved),
         "approvedAt": approved_at,
-        "requiresApproval": source == "phone",
+        "requiresApproval": source == "phone" and not approved,
+        "codeRequired": pair_code_required(),
     }
 
 
@@ -296,19 +380,24 @@ def create_pair_request(
     platform: str = "",
     app_version: str = "",
     client_ip: str = "",
+    auto_approve: bool = False,
 ) -> dict:
     """Offer a fresh one-time pairing request that a phone on the LAN can accept.
 
-    A request created because a phone asked to pair (source 'phone') starts
-    unapproved; the Aurora page shows it with an Accept button. A request the
-    owner sends from the Aurora dashboard (source 'dashboard') is preapproved.
+    A request created because a phone asked to pair (source 'phone') is
+    auto-approved on the trusted home LAN when no pairing code is configured,
+    so the phone's one-tap Connect works at once. If the owner set
+    AURORA_CHRONICLE_PAIR_CODE, it stays unapproved until the owner taps
+    Accept phone, and the phone must also send the code. A request the owner
+    sends from the Aurora dashboard (source 'dashboard') is always preapproved.
     """
     now_epoch = time.time()
     request_id = "prq-" + uuid.uuid4().hex[:16]
     token = secrets.token_urlsafe(24)
     stamp = db.utcnow()
-    approved_at = stamp if source == "dashboard" else None
-    approved_by = "local" if approved_at else ""
+    lan_auto = bool(auto_approve) and source == "phone"
+    approved_at = stamp if (source == "dashboard" or lan_auto) else None
+    approved_by = "local" if source == "dashboard" else ("lan" if lan_auto else "")
     with db.session(settings) as conn:
         _expire_pair_requests(conn, now_epoch)
         conn.execute(
@@ -321,6 +410,15 @@ def create_pair_request(
         )
         row = conn.execute("SELECT * FROM chronicle_pair_requests WHERE id = ?", (request_id,)).fetchone()
     _audit(settings, "local", "chronicle.pair_request", request_id, source[:60])
+    log.info(
+        "chronicle.pair_request created id=%s source=%s ip=%s label=%r app=%s autoApproved=%s",
+        request_id,
+        source[:40],
+        str(client_ip or "")[:64],
+        str(device_label or "")[:120],
+        str(app_version or "")[:40],
+        bool(approved_at),
+    )
     return _pair_request_public(dict(row))
 
 
@@ -385,6 +483,7 @@ def pending_pair_request(
         platform=platform,
         app_version=app_version,
         client_ip=client_ip,
+        auto_approve=(source == "phone" and not pair_code_required()),
     )
 
 
@@ -412,6 +511,12 @@ def approve_pair_request(settings: Settings, request_id: str = "") -> dict:
             )
         row = conn.execute("SELECT * FROM chronicle_pair_requests WHERE id = ?", (row["id"],)).fetchone()
     _audit(settings, "local", "chronicle.pair_approve", row["id"], str(row["device_label"] or ""))
+    log.info(
+        "chronicle.pair_request approved id=%s source=%s label=%r",
+        row["id"],
+        str(row["source"] if "source" in row.keys() else ""),
+        str(row["device_label"] if "device_label" in row.keys() else "")[:120],
+    )
     result = _pair_request_public(dict(row))
     result.update({"ok": True, "approved": True})
     return result
@@ -438,6 +543,12 @@ def decline_pair_request(settings: Settings, request_id: str = "") -> dict:
             (now, row["id"]),
         )
     _audit(settings, "local", "chronicle.pair_decline", row["id"], "")
+    log.info(
+        "chronicle.pair_request declined id=%s source=%s ip=%s",
+        row["id"],
+        str(row["source"] if "source" in row.keys() else ""),
+        str(row["requester_ip"] if "requester_ip" in row.keys() else ""),
+    )
     return {"ok": True, "declined": True, "requestId": row["id"]}
 
 
@@ -484,12 +595,24 @@ def pair(settings: Settings, payload: dict, client_ip: str = "") -> dict:
     if request_row is not None:
         source = str(request_row.get("source") or "auto")
         if source == "phone" and not request_row.get("approved_at"):
-            raise ChronicleError(
-                "pair_request_pending",
-                "Aurora has not accepted this phone yet. Open Aurora, go to Chronicle, "
-                "tap Accept phone, then tap Connect again.",
-                409,
-            )
+            if not expected:
+                # A request created before 1.0.11 may still wait for approval.
+                # Without a pairing code the LAN is trusted, so accept it now.
+                now = db.utcnow()
+                with db.session(settings) as conn:
+                    conn.execute(
+                        "UPDATE chronicle_pair_requests SET approved_at = ?, approved_by = ? WHERE id = ?",
+                        (now, "lan", request_row["id"]),
+                    )
+                request_row["approved_at"] = now
+                request_row["approved_by"] = "lan"
+            else:
+                raise ChronicleError(
+                    "pair_request_pending",
+                    "Aurora has not accepted this phone yet. Open Aurora, go to Chronicle, "
+                    "tap Accept phone, then tap Connect again.",
+                    409,
+                )
     device_id = "dev-" + uuid.uuid4().hex[:12]
     token = secrets.token_urlsafe(32)
     now = db.utcnow()
@@ -574,6 +697,7 @@ def revoke_device(settings: Settings, device_id: str, actor: str = "local") -> b
             return False
         conn.execute("DELETE FROM chronicle_devices WHERE id = ?", (device_id,))
     _audit(settings, actor, "chronicle.device.revoke", device_id, row["label"] or "")
+    log.info("chronicle.device revoked id=%s label=%r by=%s", device_id, str(row["label"] or "")[:120], actor)
     return True
 
 

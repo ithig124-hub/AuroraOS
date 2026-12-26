@@ -340,29 +340,24 @@ def test_pair_request_can_be_accepted_without_typing_a_code(client, monkeypatch)
     assert request["serverName"] == "AuroraOS"
     assert request["codeRequired"] is False
     assert request["source"] == "phone"
-    assert request["approved"] is False and request["requiresApproval"] is True
+    # On the trusted home LAN, with no pairing code set, the phone's request
+    # is accepted at once so one-tap Connect works without a second tap.
+    assert request["approved"] is True and request["approvedAt"]
+    assert request["requiresApproval"] is False
 
     # Polling again returns the same open request, not a new one.
     again = client.get(f"{BASE}/pair-request").json()
     assert again["requestId"] == request["requestId"]
     assert again["pairToken"] == request["pairToken"]
 
-    # The phone cannot pair until the owner accepts the request on Aurora.
-    waiting = client.post(
-        f"{BASE}/devices/pair",
-        json={"deviceLabel": "Ithiel's phone", "platform": "android", "appVersion": "1.2.0",
-              "requestId": request["requestId"], "pairToken": request["pairToken"]},
-    )
-    assert waiting.status_code == 409
-    assert waiting.json()["error"]["code"] == "pair_request_pending"
-    assert "Accept phone" in waiting.json()["error"]["message"]
+    # Explicit owner approval still works before the phone pairs.
     accepted = client.post(f"{BASE}/pair-request/accept", json={"requestId": request["requestId"]})
     assert accepted.status_code == 200
     assert accepted.json()["approved"] is True and accepted.json()["approvedAt"]
 
     paired = client.post(
         f"{BASE}/devices/pair",
-        json={"deviceLabel": "Ithiel's phone", "platform": "android", "appVersion": "1.2.0",
+        json={"deviceLabel": "Ithiel's phone", "platform": "android", "appVersion": "1.2.1",
               "requestId": request["requestId"], "pairToken": request["pairToken"]},
     )
     assert paired.status_code == 200, paired.text
@@ -428,6 +423,14 @@ def test_pair_request_keeps_the_optional_pair_code(client, monkeypatch):
     request = client.get(f"{BASE}/pair-request").json()
     assert request["pending"] is True
     assert request["codeRequired"] is True
+    # With a pairing code set, the phone still waits for the owner's Accept.
+    assert request["approved"] is False and request["requiresApproval"] is True
+    pending = client.post(
+        f"{BASE}/devices/pair",
+        json={"deviceLabel": "Phone", "requestId": request["requestId"], "pairToken": request["pairToken"]},
+    )
+    assert pending.status_code == 401
+    assert pending.json()["error"]["code"] == "invalid_invite"
     missing = client.post(
         f"{BASE}/devices/pair",
         json={"deviceLabel": "Phone", "requestId": request["requestId"], "pairToken": request["pairToken"]},
@@ -620,7 +623,7 @@ def test_incoming_page_shows_a_phone_request_and_never_creates_one(client, monke
         params={"deviceLabel": "Ithiel's phone", "platform": "android", "appVersion": "1.3.0"},
     ).json()
     assert polled["pending"] is True and polled["source"] == "phone"
-    assert polled["approved"] is False and polled["requiresApproval"] is True
+    assert polled["approved"] is True and polled["requiresApproval"] is False
     assert polled["deviceLabel"] == "Ithiel's phone"
     assert polled["appVersion"] == "1.3.0"
 
@@ -629,7 +632,7 @@ def test_incoming_page_shows_a_phone_request_and_never_creates_one(client, monke
     assert shown["requestId"] == polled["requestId"]
     assert shown["source"] == "phone"
     assert shown["deviceLabel"] == "Ithiel's phone"
-    assert shown["approved"] is False
+    assert shown["approved"] is True
     assert shown["requesterIp"]
 
     wrong = client.post(f"{BASE}/pair-request/accept", json={"requestId": "prq-missing"})
@@ -644,14 +647,7 @@ def test_incoming_page_shows_a_phone_request_and_never_creates_one(client, monke
 def test_remembered_phone_reconnects_without_another_approval(client, monkeypatch):
     monkeypatch.delenv("AURORA_CHRONICLE_PAIR_CODE", raising=False)
     first = client.get(f"{BASE}/pair-request").json()
-    blocked = client.post(
-        f"{BASE}/devices/pair",
-        json={"deviceLabel": "Ithiel's phone", "requestId": first["requestId"], "pairToken": first["pairToken"]},
-    )
-    assert blocked.status_code == 409
-    assert blocked.json()["error"]["code"] == "pair_request_pending"
-    assert "Accept phone" in blocked.json()["error"]["message"]
-    client.post(f"{BASE}/pair-request/accept", json={"requestId": first["requestId"]})
+    assert first["approved"] is True
     paired = client.post(
         f"{BASE}/devices/pair",
         json={"deviceLabel": "Ithiel's phone", "platform": "android", "appVersion": "1.3.0",
@@ -705,3 +701,79 @@ def test_dashboard_request_is_already_approved_and_manual_pair_still_works(clien
     )
     assert manual.status_code == 200
     assert manual.json()["deviceId"].startswith("dev-")
+
+
+def test_old_pending_phone_request_is_auto_approved_on_lan(client, monkeypatch):
+    monkeypatch.delenv("AURORA_CHRONICLE_PAIR_CODE", raising=False)
+    request = client.get(f"{BASE}/pair-request").json()
+    with db_mod.session(load_settings()) as conn:
+        conn.execute(
+            "UPDATE chronicle_pair_requests SET approved_at = NULL, approved_by = '' WHERE id = ?",
+            (request["requestId"],),
+        )
+    paired = client.post(
+        f"{BASE}/devices/pair",
+        json={"deviceLabel": "Upgrade phone", "platform": "android", "appVersion": "1.2.0",
+              "requestId": request["requestId"], "pairToken": request["pairToken"]},
+    )
+    assert paired.status_code == 200, paired.text
+    assert paired.json()["requestId"] == request["requestId"]
+    with db_mod.session(load_settings()) as conn:
+        row = conn.execute(
+            "SELECT approved_at, approved_by FROM chronicle_pair_requests WHERE id = ?",
+            (request["requestId"],),
+        ).fetchone()
+    assert row["approved_at"] and row["approved_by"] == "lan"
+
+
+def test_pair_attempts_are_logged_without_secrets(client, monkeypatch, caplog):
+    import logging
+
+    monkeypatch.delenv("AURORA_CHRONICLE_PAIR_CODE", raising=False)
+    secret_invite = "aurora-invite-secret-123"
+    with caplog.at_level(logging.INFO, logger="aurora.chronicle"):
+        ok = client.post(
+            f"{BASE}/devices/pair",
+            json={"inviteCode": secret_invite, "deviceLabel": "Log phone", "appVersion": "1.2.1"},
+        )
+        assert ok.status_code == 200, ok.text
+        token = ok.json()["deviceToken"]
+        blank = client.post(f"{BASE}/devices/pair", json={"inviteCode": "", "deviceLabel": "Log phone"})
+        assert blank.status_code == 400
+        assert blank.json()["error"]["code"] == "invite_required"
+
+        monkeypatch.setenv("AURORA_CHRONICLE_PAIR_CODE", "expected-pair-code-456")
+        wrong = client.post(
+            f"{BASE}/devices/pair",
+            json={"inviteCode": "wrong-pair-code-789", "deviceLabel": "Log phone"},
+        )
+        assert wrong.status_code == 401
+        assert wrong.json()["error"]["code"] == "invalid_invite"
+
+    logged = caplog.text
+    assert "chronicle.pair attempt" in logged
+    assert "chronicle.pair ok" in logged
+    assert "chronicle.pair rejected" in logged
+    assert "code=invite_required" in logged
+    assert "code=invalid_invite" in logged
+    assert "invite=yes" in logged and "pairToken=no" in logged
+    # Secrets (invite codes and device tokens) never go to the log.
+    for secret in (secret_invite, token, "expected-pair-code-456", "wrong-pair-code-789"):
+        assert secret not in logged
+
+
+def test_health_reports_stable_discovery_addresses(client, monkeypatch):
+    monkeypatch.delenv("AURORA_CHRONICLE_PAIR_CODE", raising=False)
+    body = client.get(f"{BASE}/health").json()
+    assert body["apiBase"] == BASE
+    assert body["port"] == 8788
+    assert isinstance(body["urls"], list) and body["urls"]
+    assert any(url.startswith("http://") and url.endswith(":8788") for url in body["urls"])
+    assert "homecloud.local" in body["hostnames"]
+    assert any("homecloud.local" in url for url in body["urls"])
+    assert body["pairing"]["required"] is False and body["pairing"]["mode"] == "lan"
+
+    monkeypatch.setenv("AURORA_CHRONICLE_PAIR_CODE", "secret")
+    coded = client.get(f"{BASE}/health").json()
+    assert coded["pairing"]["required"] is True and coded["pairing"]["mode"] == "code"
+    assert "secret" not in str(coded)

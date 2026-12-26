@@ -280,6 +280,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
         response = await call_next(request)
         path = request.url.path
+        # Pair attempts that fail before the route runs (for example a broken
+        # JSON body) must still leave a line in the log so the reason is clear.
+        if path == "/api/chronicle/v1/devices/pair" and request.method == "POST" and response.status_code in (422, 500):
+            client = request.headers.get("x-forwarded-for", "").split(",")[0].strip() or (
+                request.client.host if request.client else ""
+            )
+            logging.getLogger("aurora.chronicle").warning(
+                "chronicle.pair malformed request status=%s ip=%s", response.status_code, client
+            )
         # The startpage is framed by Aurora itself, so it may be framed by this
         # origin only; everything else stays unframeable.
         frameable = path == f"/{AETHER_ROOT}" or path.startswith(f"/{AETHER_ROOT}/")

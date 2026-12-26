@@ -323,9 +323,11 @@ marks the phone online, so it reconnects with no new request and no second
 Accept. If `AURORA_CHRONICLE_PAIR_CODE` is set, its code is still required
 (`codeRequired: true`).
 
+1.0.11 makes one-tap LAN pairing work again: when `AURORA_CHRONICLE_PAIR_CODE` is not set, a phone's `GET /pair-request` request is preapproved (`approved: true`, `requiresApproval: false`) and `POST /devices/pair` with its token succeeds at once. When a pairing code is set, the request waits for owner Accept and the code. An unapproved phone request left from an earlier version is auto-approved on its next valid pair attempt when no code is set. `GET /health` now returns a stable discovery block: `apiBase`, `port`, `urls` (raw LAN IP first, then `<hostname>.local` and `homecloud.local`), `hostnames`, and `pairing` (`required`, `mode` = `lan` or `code`, `inviteHint`). `/status` also lists `homecloud.local`. Every pair attempt writes a `chronicle.pair` log line (`attempt`, then `ok` or `rejected`) with caller IP, label, platform, app version, whether a request token or invite was sent, and the error code/message; invite codes, pair tokens and device tokens are never logged. Malformed pair bodies (422) are logged too.
+
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/health` | Service identity for the pairing check (no auth) |
+| GET | `/health` | Service identity plus the stable discovery block (`apiBase`, `port`, `urls`, `hostnames`, `pairing`) for the pairing check (no auth) |
 | GET | `/status` | Auto-connect state: `connected`, `status`, `mode`, `device`, `message`, `attempts`, `checkedAt`, `urls`, `pairing`, `discovery` (mDNS hostnames, service types, port, whether the responder is advertising) (no auth) |
 | POST | `/status/check` | Run a discovery and presence check now; returns the same shape |
 | GET | `/devices` | Paired devices with `online`, `lastSeenAt` and `lastIp` |
@@ -335,9 +337,9 @@ Accept. If `AURORA_CHRONICLE_PAIR_CODE` is set, its code is still required
 | GET | `/pair-request` | Phone polls for an open pair request; creates a `source: "phone"` request when needed (no auth). Optional query: `deviceLabel`, `platform`, `appVersion`. Returns `pending`, `requestId`, `pairToken`, `state`, `reason`, `source`, `deviceLabel`, `platform`, `appVersion`, `requesterIp`, `approved`, `approvedAt`, `requiresApproval`, `expiresAt`, `codeRequired`, `paired`, `connected` |
 | GET | `/pair-request/incoming` | Latest open request for the Aurora page; never creates one |
 | POST | `/pair-request` | Send a fresh preapproved request from the Aurora page (`source: "dashboard"`) |
-| POST | `/pair-request/accept` | Aurora owner accepts a request `{requestId}`; returns `{ok, approved, ...request}`. Pairing an unapproved `phone` request is `409 pair_request_pending` |
+| POST | `/pair-request/accept` | Aurora owner accepts a request `{requestId}`; returns `{ok, approved, ...request}`. Only needed when a pairing code is set; pairing an unapproved `phone` request with a code configured is `409 pair_request_pending` |
 | POST | `/pair-request/decline` | Decline `{requestId}`; `pending` stays false for 45 seconds |
-| POST | `/devices/pair` | Body `{inviteCode, deviceLabel, platform, appVersion, requestId?, pairToken?}`; the request token replaces the invite code for same-Wi-Fi pairing after Aurora accepts the request. Returns `deviceId`, `deviceToken`, `requestId` |
+| POST | `/devices/pair` | Body `{inviteCode, deviceLabel, platform, appVersion, requestId?, pairToken?}`; the request token replaces the invite code for same-Wi-Fi pairing. With no pairing code the phone request is already accepted; with a code it needs owner Accept and the code. Returns `deviceId`, `deviceToken`, `requestId` |
 | GET | `/items?parentId=&cursor=&query=&filter=&limit=` | Items; `filter` is `image`, `video`, `folder` or `file`. Photo/video and search requests cover the whole archive; a plain listing covers one folder |
 | GET | `/items/{id}/content` | Original bytes (files only) |
 | GET | `/items/{id}/thumbnail` | JPEG thumbnail for an image item |

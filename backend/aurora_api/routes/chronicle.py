@@ -13,6 +13,8 @@ specific pairing code.
 
 from __future__ import annotations
 
+import logging
+
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
@@ -21,6 +23,16 @@ from ..deps import require_user, require_write
 from ..errors import ApiError
 from aurora_services import chronicle, chronicle_link
 
+log = logging.getLogger("aurora.chronicle")
+
+
+def _client_ip(request: Request) -> str:
+    """Caller address, including the real client behind the nginx TLS proxy."""
+    forwarded = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    real = (request.headers.get("x-real-ip") or "").strip()
+    direct = request.client.host if request.client else ""
+    return (forwarded or real or direct)[:64]
+
 
 def mark_seen(request: Request) -> None:
     """Remember a paired device when its app calls the Chronicle API."""
@@ -28,7 +40,7 @@ def mark_seen(request: Request) -> None:
     token = header[7:].strip() if header.lower().startswith("bearer ") else ""
     if not token:
         return
-    ip = request.client.host if request.client else ""
+    ip = _client_ip(request)
     settings = request.app.state.settings
     if chronicle.touch_device(settings, token, ip):
         link = getattr(request.app.state, "chronicle_link", None)
@@ -114,11 +126,35 @@ def list_drives(request: Request, current: dict = Depends(require_user)) -> dict
 
 @router.post("/devices/pair")
 def pair(payload: PairRequest, request: Request) -> dict:
+    ip = _client_ip(request)
+    log.info(
+        "chronicle.pair attempt ip=%s label=%r platform=%s app=%s requestId=%s pairToken=%s invite=%s",
+        ip,
+        payload.deviceLabel,
+        payload.platform,
+        payload.appVersion,
+        payload.requestId or "-",
+        "yes" if payload.pairToken else "no",
+        "yes" if payload.inviteCode.strip() else "no",
+    )
     try:
-        ip = request.client.host if request.client else ""
         result = chronicle.pair(request.app.state.settings, payload.model_dump(), client_ip=ip)
     except chronicle.ChronicleError as exc:
+        log.warning(
+            "chronicle.pair rejected ip=%s code=%s status=%s message=%s",
+            ip, exc.code, exc.status, exc.message,
+        )
         _translate(exc)
+    except Exception as exc:  # noqa: BLE001 - log the reason before the 500 handler
+        log.exception("chronicle.pair failed ip=%s error=%r", ip, exc)
+        raise
+    log.info(
+        "chronicle.pair ok ip=%s deviceId=%s requestId=%s serverId=%s",
+        ip,
+        result.get("deviceId", ""),
+        result.get("requestId") or "-",
+        result.get("serverId", ""),
+    )
     link = getattr(request.app.state, "chronicle_link", None)
     if link is not None:
         link.refresh(force=True)
@@ -175,7 +211,7 @@ def get_pair_request(
         device_label=deviceLabel,
         platform=platform,
         app_version=appVersion,
-        client_ip=request.client.host if request.client else "",
+        client_ip=_client_ip(request),
     )
     return _pair_request_document(request, state)
 
