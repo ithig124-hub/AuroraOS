@@ -18,7 +18,7 @@ import pytest
 from aurora_helper import policy
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "1.0.16"
+VERSION = "1.0.17"
 
 
 def _write(path: Path, text: str, mode: int = 0o644) -> None:
@@ -171,7 +171,7 @@ def test_privileged_update_installs_helper_units_scripts_sudoers_and_backup(upda
     assert not (update_env.helper_dir / "old_marker.txt").exists()
     assert stat.S_IMODE(launcher.stat().st_mode) == 0o755
     assert stat.S_IMODE((update_env.helper_dir / "aurora_helper" / "policy.py").stat().st_mode) == 0o644
-    assert '__version__ = "1.0.16"' in (update_env.helper_dir / "aurora_helper" / "__init__.py").read_text(encoding="utf-8")
+    assert '__version__ = "1.0.17"' in (update_env.helper_dir / "aurora_helper" / "__init__.py").read_text(encoding="utf-8")
 
     # Deploy scripts and update commands are installed root-owned by the helper.
     assert "fake update" in (update_env.deploy_dir / "update.sh").read_text(encoding="utf-8")
@@ -270,7 +270,7 @@ def test_shell_rollback_script_restores_helper_units_and_scripts(update_env):
 
 def test_privileged_update_rejects_staging_outside_update_work_folder(update_env):
     staging = _stage_release(update_env.data_dir)
-    outside = update_env.tmp / "elsewhere" / "aurora-1.0.16"
+    outside = update_env.tmp / "elsewhere" / "aurora-1.0.17"
     import shutil
 
     shutil.copytree(staging, outside)
@@ -411,4 +411,4 @@ def test_deploy_wiring_installs_full_update_paths_and_scripts_parse():
         assert proc.returncode == 0, f"{relative}: {proc.stderr}"
     for relative in ("deploy/update.sh", "deploy/aurora-update.sh", "deploy/aurora-privileged-rollback.sh", "deploy/aurora-remote.sh"):
         assert stat.S_IMODE((ROOT / relative).stat().st_mode) & 0o111, f"{relative} must be executable"
-    assert "1.0.16" in (ROOT / "privileged-helper" / "aurora_helper" / "__init__.py").read_text(encoding="utf-8")
+    assert "1.0.17" in (ROOT / "privileged-helper" / "aurora_helper" / "__init__.py").read_text(encoding="utf-8")

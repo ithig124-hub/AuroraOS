@@ -70,6 +70,11 @@
   white-space: pre-wrap;
 }
 .terminal-bootstrap-status { margin-bottom: var(--gap, 14px); }
+.terminal-preflight { margin-top: 12px; padding: 10px 12px; border-radius: var(--r-sm); border: 1px solid var(--line); background: var(--field); display: grid; gap: 8px; }
+.terminal-preflight-list { display: grid; gap: 8px; }
+.terminal-preflight-item { display: grid; grid-template-columns: auto 1fr; gap: 8px; align-items: start; }
+.terminal-preflight-item > div { min-width: 0; overflow-wrap: anywhere; }
+.terminal-preflight-fix { margin-top: 3px; color: var(--ink-soft); font-family: var(--font-mono); font-size: .72rem; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
 @media (max-width: 760px) {
   .terminal-setup-grid { grid-template-columns: 1fr; }
   .terminal-setup-grid .btn { width: 100%; justify-content: center; }

@@ -72,6 +72,15 @@ def terminal_bootstrap_log(request: Request, current: dict = Depends(require_use
     return {"log": terminal.bootstrap_log(settings), "state": terminal.read_bootstrap_state(settings)}
 
 
+@router.get("/bootstrap/preflight")
+def terminal_bootstrap_preflight(
+    request: Request, user: str = "", current: dict = Depends(require_user)
+) -> dict:
+    """Read-only one-time setup checks that need no password."""
+    settings = request.app.state.settings
+    return terminal.bootstrap_preflight(settings, admin_user=user[:64])
+
+
 def _error_payload(code: str, message: str) -> dict:
     return {"type": "error", "code": code, "message": message}
 

@@ -25,6 +25,26 @@ type BootstrapState = {
   exit_code?: number;
   error?: string;
   pid?: number;
+  step?: string;
+  output?: string;
+  prompts_answered?: number;
+};
+
+type PreflightCheck = {
+  id: string;
+  label: string;
+  status: "ok" | "fail" | "info" | "warn" | string;
+  detail: string;
+  fix?: string;
+};
+
+type Preflight = {
+  ok: boolean;
+  checks: PreflightCheck[];
+  state: BootstrapState;
+  log: string;
+  commands: string[];
+  ssh_note: string;
 };
 
 type TerminalStatus = {
@@ -138,6 +158,9 @@ export function Terminal() {
   const [bootstrapPolling, setBootstrapPolling] = useState(false);
   const [bootstrapState, setBootstrapState] = useState<BootstrapState | null>(null);
   const [bootstrapLog, setBootstrapLog] = useState("");
+  const [preflight, setPreflight] = useState<Preflight | null>(null);
+  const [preflightBusy, setPreflightBusy] = useState(false);
+  const [preflightError, setPreflightError] = useState("");
 
   const wsRef = useRef<WebSocket | null>(null);
   const outputRef = useRef<HTMLPreElement | null>(null);
@@ -274,6 +297,47 @@ export function Terminal() {
     // Connect once when the page opens.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Load the saved setup output whenever the page opens on a finished or
+  // failed attempt, so the failure card never hides the real output.
+  useEffect(() => {
+    const current = bootstrapState;
+    if (!current || current.state === "idle") return;
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const result = await api<{ log: string; state: BootstrapState }>("/terminal/bootstrap/log");
+        if (cancelled) return;
+        if (result.log) setBootstrapLog(result.log);
+        if (result.state && result.state.state && result.state.state !== "idle") {
+          setBootstrapState((previous) => (previous && previous.state === result.state.state ? { ...previous, ...result.state } : previous));
+        }
+      } catch {
+        /* The API may be restarting; the running poll below retries. */
+      }
+    };
+    void load();
+    return () => {
+      cancelled = true;
+    };
+    // Only reload when the attempt or its final state changes, not on every poll.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bootstrapState?.state, bootstrapState?.finished_at, bootstrapState?.started_at]);
+
+  const checkSetup = useCallback(async () => {
+    setPreflightBusy(true);
+    setPreflightError("");
+    try {
+      const user = bootstrapUser.trim();
+      const result = await api<Preflight>(`/terminal/bootstrap/preflight${user ? `?user=${encodeURIComponent(user)}` : ""}`);
+      setPreflight(result);
+      if (result.log) setBootstrapLog(result.log);
+    } catch (err) {
+      setPreflightError(err instanceof ApiError ? err.message : "The setup check could not run.");
+    } finally {
+      setPreflightBusy(false);
+    }
+  }, [bootstrapUser]);
 
   // The one-time setup restarts Aurora. Poll the state and log while it runs;
   // a failed request simply means the API is restarting.
@@ -545,6 +609,47 @@ export function Terminal() {
               {bootstrapPolling ? "Running setup…" : "Download and run one-time setup"}
             </button>
           </div>
+          <div className="row wrap" style={{ gap: 8, alignItems: "center" }}>
+            <button className="btn btn-sm" onClick={() => void checkSetup()} disabled={preflightBusy || bootstrapPolling}>
+              <Icon name={preflightBusy ? "refresh" : "terminal"} size={13} className={preflightBusy ? "spin" : undefined} />
+              {preflightBusy ? "Checking…" : "Check setup (no password)"}
+            </button>
+            <span className="tiny faint">Shows what is missing and the last setup output. It changes nothing.</span>
+          </div>
+          {preflightError ? <p className="terminal-error">{preflightError}</p> : null}
+          {preflight ? (
+            <div className="terminal-preflight" aria-label="One-time setup check">
+              <div className="row wrap" style={{ gap: 8, alignItems: "center" }}>
+                <Badge tone={preflight.ok ? "ok" : "danger"} dot>
+                  {preflight.ok ? "No blocking problem found" : "A check needs attention"}
+                </Badge>
+                <span className="tiny faint">{preflight.ssh_note}</span>
+              </div>
+              <div className="terminal-preflight-list">
+                {preflight.checks.map((check) => (
+                  <div className="terminal-preflight-item" key={check.id}>
+                    <Badge tone={check.status === "ok" ? "ok" : check.status === "fail" ? "danger" : "warn"}>
+                      {check.status === "ok" ? "OK" : check.status === "fail" ? "Fix" : "Note"}
+                    </Badge>
+                    <div>
+                      <strong className="small">{check.label}</strong>
+                      <div className="small muted">{check.detail}</div>
+                      {check.fix ? <div className="small terminal-preflight-fix">{check.fix}</div> : null}
+                    </div>
+                  </div>
+                ))}
+              </div>
+              {preflight.state?.error ? (
+                <p className="small terminal-error">Last result: {preflight.state.error}</p>
+              ) : null}
+              {preflight.state?.step ? <p className="tiny faint">Last step: {preflight.state.step}</p> : null}
+              {preflight.log ? (
+                <pre className="terminal-output terminal-bootstrap-log" aria-label="Last one-time setup output">
+                  {preflight.log}
+                </pre>
+              ) : null}
+            </div>
+          ) : null}
           {bootstrapError ? <p className="terminal-error">{bootstrapError}</p> : null}
           <div className="terminal-commands">
             <span className="tiny faint">Or paste these two commands in the terminal below. The second command asks for the Pi login above:</span>
@@ -599,11 +704,40 @@ export function Terminal() {
           {bootstrapState.state === "failed" ? (
             <Callout tone="danger" title="The one-time setup did not finish">
               <span>{bootstrapState.error || "Read the log below for the last step."}</span>
+              {bootstrapState.step ? (
+                <span className="small" style={{ display: "block", marginTop: 6 }}>
+                  Last step: {bootstrapState.step}
+                </span>
+              ) : null}
+              <span className="small" style={{ display: "block", marginTop: 6 }}>
+                If it keeps failing, run these two commands over SSH on the Pi with an account that can use sudo:
+              </span>
+              <span className="terminal-commands" style={{ marginTop: 6 }}>
+                {bootstrapCommands.map((line) => (
+                  <span className="terminal-command-line" key={`fail-${line}`}>
+                    <code className="mono small">{line}</code>
+                    <button className="btn btn-sm" onClick={() => void copy(line, `fail-${line}`)}>
+                      <Icon name="save" size={13} /> {copied === `fail-${line}` ? "Copied" : "Copy"}
+                    </button>
+                  </span>
+                ))}
+              </span>
             </Callout>
           ) : null}
-          <pre className="terminal-output terminal-bootstrap-log" aria-label="One-time setup output">
-            {bootstrapLog || (bootstrapState.state === "running" ? "Waiting for output…" : "No output was recorded.")}
-          </pre>
+          {bootstrapState.state === "failed" && bootstrapState.output && !bootstrapLog ? (
+            <pre className="terminal-output terminal-bootstrap-log" aria-label="One-time setup output">
+              {bootstrapState.output}
+            </pre>
+          ) : (
+            <pre className="terminal-output terminal-bootstrap-log" aria-label="One-time setup output">
+              {bootstrapLog ||
+                (bootstrapState.state === "running" || bootstrapState.state === "starting"
+                  ? "Waiting for output…"
+                  : bootstrapState.state === "failed"
+                    ? "No output was saved for this attempt. Press Check setup (no password) above to see what is missing."
+                    : "No output was recorded.")}
+            </pre>
+          )}
         </section>
       ) : null}
 

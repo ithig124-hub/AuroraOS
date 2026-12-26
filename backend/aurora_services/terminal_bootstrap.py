@@ -5,15 +5,21 @@ Started by ``aurora_services.terminal.start_bootstrap`` in its own session so it
 survives the API restart that the Aurora updater triggers. The password arrives
 once over stdin as JSON, is never put in argv or a file, and is used only to
 answer the real ``su`` and ``sudo`` prompts on a private PTY. Echo is disabled
-on the PTY, so the password cannot leak into the log.
+on the PTY, and any echoed copy of the password is masked before it reaches the
+log, the state file or the error text.
 
 The helper runs only the fixed setup command::
 
     su - <admin_user> -c "sudo bash <script>"
 
 and writes plain output to ``bootstrap.log`` plus the final state and an audit
-row. Nothing else is accepted from the client; the parent already validated the
-script, the account and the confirmation.
+row. Each step ("Waiting for the Pi login password prompt", "Answering the sudo
+password prompt", "Running the Aurora updater script") is written to the log
+and to the state, so a failure shows exactly where it stopped. The final state
+also carries the last lines of terminal output, so the page can show the real
+error even when the log cannot be read. Nothing else is accepted from the
+client; the parent already validated the script, the account and the
+confirmation.
 """
 
 from __future__ import annotations
@@ -33,12 +39,40 @@ import time
 from pathlib import Path
 
 ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)|[@-Z\\-_])")
-PROMPT_RE = re.compile(r"(?:password[^\n:]*:|\[sudo\][^\n]*:)\s*$", re.IGNORECASE)
-AUTH_FAIL_RE = re.compile(
-    r"(authentication failure|incorrect password|sorry, try again|not in the sudoers|is not allowed to execute|no password was provided|a password is required)",
+# Password prompts differ between tools and languages. Match "Password:",
+# "Password:", "[sudo] password for ithiel:" and translated prompts, and allow
+# the prompt to arrive in the middle of a larger chunk of output (the regex is
+# anchored to the end of what has been read so far, not to the start of a line).
+PASSWORD_WORD = (
+    r"(?:password|passwd|passwort|kennwort|contrase[nñ]a|contrasenya|"
+    r"mot de passe|wachtwoord|senha|parola|hasło|heslo)"
+)
+PROMPT_RE = re.compile(
+    rf"(?:\[sudo\][^\n]{{0,160}}:|{PASSWORD_WORD}[^\n:]{{0,160}}:)\s*$",
     re.IGNORECASE,
 )
-MAX_PROMPTS = 3
+SUDO_PROMPT_RE = re.compile(r"\[sudo\]|sudo", re.IGNORECASE)
+AUTH_FAIL_RE = re.compile(
+    r"(authentication failure|incorrect password|sorry, try again|"
+    r"\d+ incorrect password attempts|auth could not identify password)",
+    re.IGNORECASE,
+)
+SUDOERS_RE = re.compile(
+    r"(not in the sudoers|is not allowed to execute|may not run sudo|no sudoers entry)",
+    re.IGNORECASE,
+)
+NO_TTY_RE = re.compile(
+    r"(a terminal is required|no tty present|must be run from a terminal|"
+    r"unable to read password|no askpass program specified)",
+    re.IGNORECASE,
+)
+NO_PASSWORD_RE = re.compile(r"(no password was provided|auth could not identify password)", re.IGNORECASE)
+MAX_PROMPTS = 4
+# Wait a moment after a prompt appears before typing the password. Some PAM
+# conversation helpers print the prompt and then flush pending terminal input
+# while they disable echo. Typing at once can be discarded by that flush; a
+# short pause (like a person typing) survives it.
+PROMPT_SETTLE_SECONDS = 0.15
 
 
 def _now() -> str:
@@ -50,6 +84,13 @@ def _clean(data: bytes) -> str:
     text = ANSI_RE.sub("", text)
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     return "".join(ch for ch in text if ch in "\n\t" or ord(ch) >= 32)
+
+
+def _redact(text: str, password: str) -> str:
+    """Mask the password if a terminal or tool ever echoed it."""
+    if password:
+        text = text.replace(password, "********")
+    return text
 
 
 def _write_json(path: Path, payload: dict) -> None:
@@ -86,6 +127,21 @@ def _disable_echo(master: int) -> None:
         termios.tcsetattr(master, termios.TCSANOW, attrs)
     except (termios.error, OSError):
         pass
+
+
+def _no_new_privs() -> bool:
+    """True when the service runs with the kernel's no-new-privileges flag.
+
+    In that mode setuid tools such as su and sudo cannot switch users, so even
+    a correct password fails. The check is read-only and needs no password.
+    """
+    try:
+        for line in Path("/proc/self/status").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("NoNewPrivs:"):
+                return line.split()[1] == "1"
+    except (OSError, IndexError):
+        pass
+    return False
 
 
 def _read_config() -> dict:
@@ -126,6 +182,19 @@ def run(config: dict) -> int:
     except OSError:
         pass
 
+    step = "Starting the one-time setup"
+    output_tail = ""
+    prompts_sent = 0
+
+    def note(message: str) -> None:
+        nonlocal step
+        step = message
+        try:
+            log.write(f"\n[aurora] {message}\n")
+            log.flush()
+        except Exception:  # noqa: BLE001 - the log may already be closed
+            pass
+
     def finish(state: str, code: int, error: str = "") -> int:
         finished = {
             **base_state,
@@ -134,6 +203,9 @@ def run(config: dict) -> int:
             "finished_at": _now(),
             "log_path": str(log_path),
             "admin_user": admin_user,
+            "step": step,
+            "prompts_answered": prompts_sent,
+            "output": _redact(output_tail[-1500:], password),
         }
         if error:
             finished["error"] = error
@@ -148,7 +220,9 @@ def run(config: dict) -> int:
             pass
         if state == "finished" and code == 0:
             _audit(db_path, actor, f"admin={admin_user}", "ok", f"One-time setup finished with exit code 0. Log {log_path}", ip)
-        elif error.startswith("The Pi administrator"):
+        elif state == "failed" and (
+            error.startswith("The Pi administrator") or "not allowed to use sudo" in error
+        ):
             _audit(db_path, actor, f"admin={admin_user}", "denied", error, ip)
         else:
             _audit(db_path, actor, f"admin={admin_user}", "error", f"{error or 'Setup failed'} (exit code {code})", ip)
@@ -166,8 +240,9 @@ def run(config: dict) -> int:
         "TERM": "dumb",
     }
     log.write(f"Aurora one-time setup as {admin_user}\n")
-    log.write(f"Command: {command}\n\n")
+    log.write(f"Command: {command}\n")
     log.flush()
+    note(f"Starting the login as {admin_user} through {su_bin}. Waiting for the Pi login password prompt (su).")
 
     try:
         pid, master = pty.fork()
@@ -185,8 +260,6 @@ def run(config: dict) -> int:
     _disable_echo(master)
     deadline = time.monotonic() + max(30, timeout_seconds)
     pending_text = ""
-    prompts_sent = 0
-    output_tail = ""
     exit_code = -1
     timed_out = False
     eof = False
@@ -222,21 +295,37 @@ def run(config: dict) -> int:
                 break
             text = _clean(data)
             if text:
+                safe_text = _redact(text, password)
                 try:
-                    log.write(text)
+                    log.write(safe_text)
                     log.flush()
                 except OSError:
                     pass
-                output_tail = (output_tail + text)[-4000:]
-                pending_text = (pending_text + text)[-400:]
+                output_tail = (output_tail + safe_text)[-8000:]
+                pending_text = (pending_text + safe_text)[-1000:]
                 if PROMPT_RE.search(pending_text) and prompts_sent < MAX_PROMPTS:
-                    # Echo is off on the PTY, so the password is not written
-                    # to the output stream or the log.
+                    prompt = PROMPT_RE.search(pending_text).group(0)  # type: ignore[union-attr]
+                    is_sudo = prompts_sent >= 1 or bool(SUDO_PROMPT_RE.search(prompt))
+                    if is_sudo:
+                        note("Answering the sudo password prompt (password hidden).")
+                    else:
+                        note("Answering the Pi login password prompt from su (password hidden).")
+                    # Give the prompt owner time to finish changing the terminal
+                    # mode (some flush pending input there) before typing.
+                    time.sleep(PROMPT_SETTLE_SECONDS)
                     try:
                         os.write(master, (password + "\n").encode("utf-8"))
                     except OSError:
                         pass
                     prompts_sent += 1
+                    pending_text = ""
+                    if is_sudo:
+                        note("Password sent to sudo. Waiting for the Aurora updater script to run and finish.")
+                    else:
+                        note("Password sent to su. Waiting for the sudo password prompt or the updater output.")
+                    continue
+                if prompts_sent >= MAX_PROMPTS and PROMPT_RE.search(pending_text):
+                    note("The password prompt was shown again after the password was sent.")
                     pending_text = ""
     finally:
         if timed_out:
@@ -263,25 +352,51 @@ def run(config: dict) -> int:
         password = ""  # drop the local reference as soon as the child is done
 
     if timed_out:
-        return finish("failed", -1, f"The one-time setup did not finish in {max(30, timeout_seconds)} seconds. Read the log for the last step.")
+        return finish(
+            "failed",
+            -1,
+            f"The one-time setup did not finish in {max(30, timeout_seconds)} seconds. Last step: {step}. "
+            "Nothing was changed. Read the output below, or run the two commands shown on the Terminal page over SSH.",
+        )
     if exit_code == 0:
         return finish("finished", 0)
-    if prompts_sent and AUTH_FAIL_RE.search(output_tail):
+    if SUDOERS_RE.search(output_tail):
         return finish(
             "failed",
             exit_code,
-            "The Pi administrator username or password was not correct. Nothing was changed. Use your normal Pi login account and try again.",
+            f"The Pi account '{admin_user}' is not allowed to use sudo. Nothing was changed. "
+            "Add it to the sudo group on the Pi, or run the two commands shown in the Terminal page over SSH "
+            "with a Pi administrator account.",
         )
     if AUTH_FAIL_RE.search(output_tail):
+        where = "sudo" if prompts_sent >= 2 else "su (Pi login)"
+        extra = ""
+        if _no_new_privs():
+            extra = (
+                " Note: this Aurora service runs with the no-new-privileges flag, which blocks su and sudo "
+                "even with the right password. Press 'Check setup (no password)' on the Terminal page for the fix."
+            )
         return finish(
             "failed",
             exit_code,
-            "The Pi administrator account could not use sudo. Use an account that can run sudo on the Pi, or check the log.",
+            "The Pi administrator username or password was not correct at the "
+            f"{where} step. Nothing was changed. Use your normal Pi login account and try again."
+            f"{extra} If the same password works over SSH, run the two commands shown in the Terminal page over SSH.",
         )
+    if NO_TTY_RE.search(output_tail) or NO_PASSWORD_RE.search(output_tail) or prompts_sent == 0:
+        return finish(
+            "failed",
+            exit_code,
+            f"The one-time setup stopped at the step '{step}' before it could finish (exit code {exit_code}). "
+            "Nothing was changed. Read the output below, or run the two commands shown in the Terminal page over SSH.",
+        )
+    last_line = next((line.strip() for line in reversed(output_tail.splitlines()) if line.strip()), "")
+    tail_note = f" Last output: {last_line[:300]}" if last_line else ""
     return finish(
         "failed",
         exit_code,
-        f"The one-time setup stopped with exit code {exit_code}. Read the log below. Nothing else was changed by Aurora.",
+        f"The one-time setup stopped with exit code {exit_code} at the step '{step}'.{tail_note} "
+        "Read the output below. Nothing else was changed by Aurora.",
     )
 
 

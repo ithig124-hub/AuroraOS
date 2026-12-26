@@ -43,8 +43,10 @@ from aurora_api.config import APP_VERSION, Settings
 from aurora_services import remote_access, updater
 
 try:  # POSIX only
+    import grp
     import pwd
 except ImportError:  # pragma: no cover - Windows dev
+    grp = None  # type: ignore[assignment]
     pwd = None  # type: ignore[assignment]
 
 log = logging.getLogger("aurora.terminal")
@@ -828,6 +830,245 @@ def start_bootstrap(
         "admin_user": username,
         "log_url": "/api/v1/terminal/bootstrap/log",
         "message": "One-time setup started. Aurora will restart. Keep this page open; it reconnects by itself.",
+    }
+
+
+def _service_no_new_privs() -> bool:
+    """True when this process runs with Linux's no-new-privileges flag set."""
+    try:
+        for line in Path("/proc/self/status").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("NoNewPrivs:"):
+                return line.split()[1] == "1"
+    except (OSError, IndexError):
+        pass
+    return False
+
+
+def _groups_for_user(username: str) -> list[str]:
+    if pwd is None or grp is None:
+        return []
+    try:
+        entry = pwd.getpwnam(username)
+    except KeyError:
+        return []
+    groups: set[str] = set()
+    try:
+        for group in grp.getgrall():
+            if username in group.gr_mem or group.gr_gid == entry.pw_gid:
+                groups.add(group.gr_name)
+    except OSError:
+        pass
+    return sorted(groups)
+
+
+def _pam_su_restrictions() -> list[str]:
+    """Active pam_wheel-style lines in /etc/pam.d/su or su-l that limit su."""
+    hits: list[str] = []
+    for name in ("su", "su-l"):
+        path = Path("/etc/pam.d") / name
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or "pam_wheel" not in stripped:
+                continue
+            if "trust" in stripped or "root_only" in stripped:
+                continue
+            hits.append(f"{path}: {stripped}")
+    return hits
+
+
+ADMIN_GROUP_NAMES = ("sudo", "wheel", "admin")
+
+
+def bootstrap_preflight(settings: Settings, admin_user: str = "") -> dict:
+    """Read-only checks for the one-time setup that need no password.
+
+    Shows why su or sudo would fail (for example a no-new-privileges service
+    flag, a missing sudo group entry, or a PAM rule that limits su), the last
+    setup output, and the two commands to run over SSH as a fallback.
+    """
+    checks: list[dict] = []
+
+    def add(check_id: str, label: str, status: str, detail: str, fix: str = "") -> None:
+        checks.append({"id": check_id, "label": label, "status": status, "detail": detail, "fix": fix})
+
+    account = None
+    try:
+        account = _shell_account()
+    except TerminalError as exc:
+        add(
+            "service",
+            "Aurora Terminal service account",
+            "fail",
+            exc.message,
+            "Run aurora-api as the unprivileged aurora user.",
+        )
+    if account is not None:
+        add(
+            "service",
+            "Aurora Terminal service account",
+            "ok",
+            f"The Terminal runs commands as {account.pw_name}, never as root.",
+        )
+    service_groups = _groups_for_user(account.pw_name) if account is not None else []
+
+    if _service_no_new_privs():
+        add(
+            "no_new_privs",
+            "User switching is allowed",
+            "fail",
+            "The Aurora service runs with the no-new-privileges flag. Linux then blocks su and sudo from switching users, "
+            "so even the correct Pi password fails with an authentication error.",
+            "On the Pi over SSH, find the setting: grep -rn NoNewPrivileges /etc/systemd/system/aurora-api.service /etc/systemd/system/aurora-api.service.d/ ; "
+            "remove NoNewPrivileges=yes from that file, then run: sudo systemctl daemon-reload && sudo systemctl restart aurora-api.service",
+        )
+    else:
+        add(
+            "no_new_privs",
+            "User switching is allowed",
+            "ok",
+            "The no-new-privileges flag is off, so su and sudo can switch users.",
+        )
+
+    for check_id, label, binary, package in (
+        ("su_bin", "su is installed", su_bin(), "util-linux"),
+        ("sudo_bin", "sudo is installed", sudo_bin(), "sudo"),
+    ):
+        ready = bool(binary) and os.path.isfile(binary) and os.access(binary, os.X_OK)
+        add(
+            check_id,
+            label,
+            "ok" if ready else "fail",
+            f"{binary} is ready." if ready else f"{binary} was not found or is not executable.",
+            "" if ready else f"Over SSH, install it: sudo apt-get install -y {package}",
+        )
+
+    username = (admin_user or "").strip()
+    if username and pwd is not None:
+        try:
+            entry = pwd.getpwnam(username)
+        except KeyError:
+            add(
+                "admin_user",
+                "Pi login account and sudo rights",
+                "fail",
+                f"The Pi user '{username}' does not exist. Check the exact name (ls /home shows the home folders).",
+                "Type the exact Pi login name, or run the two commands over SSH as an administrator.",
+            )
+        else:
+            shell_name = os.path.basename(entry.pw_shell or "")
+            shell_ok = shell_name not in {"nologin", "false", "sync", "shutdown", "halt"}
+            groups = _groups_for_user(username)
+            admin_groups = sorted(set(ADMIN_GROUP_NAMES).intersection(groups))
+            if not shell_ok:
+                add(
+                    "admin_user",
+                    "Pi login account and sudo rights",
+                    "fail",
+                    f"'{username}' cannot log in because its shell is {entry.pw_shell or 'missing'}.",
+                    "Use a different Pi account that can log in.",
+                )
+            elif admin_groups:
+                add(
+                    "admin_user",
+                    "Pi login account and sudo rights",
+                    "ok",
+                    f"'{username}' has a login shell and is in the {', '.join(admin_groups)} group.",
+                )
+            else:
+                add(
+                    "admin_user",
+                    "Pi login account and sudo rights",
+                    "fail",
+                    f"'{username}' exists, but it is not in the sudo, wheel or admin group "
+                    f"(groups: {', '.join(groups) or 'none'}). sudo will refuse the setup even with the right password.",
+                    f"Over SSH, add it to the sudo group and log in again: sudo usermod -aG sudo {username} ; "
+                    "or run the two commands over SSH with an account that can use sudo.",
+                )
+
+    pam_hits = _pam_su_restrictions()
+    if pam_hits:
+        allowed = sorted(set(ADMIN_GROUP_NAMES).intersection(service_groups))
+        if allowed:
+            add(
+                "pam_su",
+                "su is allowed for the Aurora service",
+                "ok",
+                f"PAM limits su to certain groups, and the Aurora user is in {', '.join(allowed)}.",
+            )
+        else:
+            add(
+                "pam_su",
+                "su is allowed for the Aurora service",
+                "fail",
+                "PAM limits su to certain groups and the Aurora service user is not in them, so su cannot switch "
+                f"to the Pi account. Rule: {pam_hits[0][:200]}",
+                "Run the two commands over SSH as a Pi account with sudo rights instead.",
+            )
+    else:
+        add(
+            "pam_su",
+            "su is allowed for the Aurora service",
+            "ok",
+            "PAM does not limit which user may run su.",
+        )
+
+    try:
+        privileged = updater.privileged_readiness(settings)
+    except Exception as exc:  # noqa: BLE001 - status must still load
+        privileged = {"ready": False, "reason": f"Could not ask the privileged helper: {exc}"}
+    sudo_ready = sudo_update_ready(settings)
+    helper_ready = bool(privileged.get("ready"))
+    if helper_ready and sudo_ready:
+        add(
+            "helper",
+            "Privileged helper and sudo rule",
+            "ok",
+            "The helper and the narrow sudo rule are installed. The one-time setup is not needed.",
+        )
+    else:
+        reasons: list[str] = []
+        if not helper_ready:
+            reasons.append(str(privileged.get("reason") or "The privileged helper is not ready."))
+        if not sudo_ready:
+            reasons.append("The narrow sudo rule for aurora-update is not installed yet.")
+        add(
+            "helper",
+            "Privileged helper and sudo rule",
+            "info",
+            "The one-time setup is still needed: " + " ".join(reasons),
+        )
+
+    script = Path(bootstrap_script_path())
+    try:
+        _validate_bootstrap_script(script)
+        add("script", "Updater script", "ok", f"{script} is present and looks like the Aurora updater script.")
+    except TerminalError as exc:
+        add(
+            "script",
+            "Updater script",
+            "info",
+            exc.message,
+            "The one-time setup downloads the script again before it runs.",
+        )
+
+    commands = [
+        f"curl -fsSL {BOOTSTRAP_URL} -o /tmp/aurora-update",
+        "sudo bash /tmp/aurora-update",
+    ]
+    return {
+        "ok": not any(check["status"] == "fail" for check in checks),
+        "checks": checks,
+        "state": read_bootstrap_state(settings),
+        "log": bootstrap_log(settings, limit=8192),
+        "commands": commands,
+        "ssh_note": (
+            "Run these two commands over SSH on the Pi as an account that can use sudo: "
+            "the first downloads the updater, the second runs it. No password is needed on this page."
+        ),
     }
 
 

@@ -578,6 +578,184 @@ def test_bootstrap_script_validation_rejects_symlinks_and_wrong_files(tmp_path):
     assert terminal._validate_bootstrap_script(real).startswith(b"#!")
 
 
+def test_one_time_setup_handles_awkward_prompt_chunks_and_sudo_without_space(tmp_path, monkeypatch):
+    """Regression: prompts split across chunks, mixed with other text, and
+    the Armbian-style sudo prompt without a trailing space."""
+    from aurora_services import terminal
+
+    password = "Pi-admin-pass-42"
+    marker = tmp_path / "setup-marker"
+    script = tmp_path / "tmp" / "aurora-update"
+    _write_exec(
+        script,
+        "#!/usr/bin/env bash\n"
+        "# AURORA_UPDATE_REPO test and deploy/update.sh marker\n"
+        "echo 'awkward prompt setup ran as root'\n"
+        f"echo marker-ok > {marker}\n",
+    )
+    prompt_code = """
+import os, sys, termios, time
+
+def read_pw(fd):
+    old = termios.tcgetattr(fd)
+    new = old[:]
+    new[3] &= ~termios.ECHO
+    termios.tcsetattr(fd, termios.TCSANOW, new)
+    buf = b""
+    while True:
+        c = os.read(fd, 1)
+        if not c or c in (b"\\n", b"\\r"):
+            break
+        buf += c
+    termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    return buf.decode()
+"""
+    su = _write_exec(
+        tmp_path / "bin" / "fake-su",
+        "#!/usr/bin/env python3\n"
+        "import os, shlex, subprocess, sys, time\n"
+        + prompt_code
+        + f"EXPECTED = {password!r}\n"
+        "args = sys.argv[1:]\n"
+        "cmd = args[args.index('-c') + 1] if '-c' in args else ''\n"
+        "# The prompt arrives in two pieces after unrelated output.\n"
+        "sys.stdout.write('Welcome to the Pi\\nPass')\n"
+        "sys.stdout.flush()\n"
+        "time.sleep(0.1)\n"
+        "sys.stdout.write('word: ')\n"
+        "sys.stdout.flush()\n"
+        "pwd = read_pw(sys.stdin.fileno())\n"
+        "if pwd != EXPECTED:\n"
+        "    print('\\nsu: Authentication failure', flush=True)\n"
+        "    sys.exit(1)\n"
+        "print('', flush=True)\n"
+        "sys.exit(subprocess.call(shlex.split(cmd)))\n",
+    )
+    sudo = _write_exec(
+        tmp_path / "bin" / "fake-sudo",
+        "#!/usr/bin/env python3\n"
+        "import os, sys\n"
+        + prompt_code
+        + f"EXPECTED = {password!r}\n"
+        "# Armbian-style prompt in the same write as other text, no trailing space.\n"
+        "sys.stdout.write('We trust you have received the usual lecture.\\n[sudo] password for ithiel:')\n"
+        "sys.stdout.flush()\n"
+        "pwd = read_pw(sys.stdin.fileno())\n"
+        "if pwd != EXPECTED:\n"
+        "    print('\\nSorry, try again.', flush=True)\n"
+        "    sys.exit(1)\n"
+        "print('', flush=True)\n"
+        "os.execvp('/bin/bash', ['bash'] + sys.argv[2:])\n",
+    )
+    monkeypatch.setenv("AURORA_TERMINAL_SU_BIN", str(su))
+    monkeypatch.setenv("AURORA_TERMINAL_SUDO_BIN", str(sudo))
+    monkeypatch.setenv("AURORA_TERMINAL_BOOTSTRAP_SCRIPT", str(script))
+
+    class Settings:
+        data_dir = tmp_path / "data"
+        db_path = tmp_path / "data" / "aurora.db"
+
+    settings = Settings()
+    terminal.start_bootstrap(
+        settings,
+        "local",
+        "127.0.0.1",
+        admin_user=_current_user(),
+        admin_password=password,
+        source="manual",
+        confirm=True,
+    )
+    deadline = time.time() + 10
+    state = terminal.read_bootstrap_state(settings)
+    while time.time() < deadline and state.get("state") not in {"finished", "failed"}:
+        time.sleep(0.05)
+        state = terminal.read_bootstrap_state(settings)
+    assert state["state"] == "finished", state
+    assert state["exit_code"] == 0
+    assert marker.read_text(encoding="utf-8").strip() == "marker-ok"
+    assert password not in json.dumps(state)
+    assert password not in terminal.bootstrap_log(settings)
+    assert state.get("step")
+
+
+def test_one_time_setup_sudoers_failure_is_not_blamed_on_the_password(tmp_path, monkeypatch):
+    from aurora_services import terminal
+
+    script = tmp_path / "tmp" / "aurora-update"
+    _write_exec(script, "#!/usr/bin/env bash\n# AURORA_UPDATE_REPO deploy/update.sh\necho ran\n")
+    su = _write_exec(
+        tmp_path / "bin" / "fake-su",
+        "#!/usr/bin/env python3\n"
+        "import shlex, subprocess, sys, termios\n"
+        "fd = sys.stdin.fileno()\n"
+        "old = termios.tcgetattr(fd)\n"
+        "new = old[:]\nnew[3] &= ~termios.ECHO\n"
+        "termios.tcsetattr(fd, termios.TCSANOW, new)\n"
+        "sys.stdout.write('Password: '); sys.stdout.flush()\n"
+        "sys.stdin.readline()\n"
+        "termios.tcsetattr(fd, termios.TCSADRAIN, old)\n"
+        "print('')\n"
+        "args = sys.argv[1:]\n"
+        "cmd = args[args.index('-c') + 1] if '-c' in args else ''\n"
+        "sys.exit(subprocess.call(shlex.split(cmd)))\n",
+    )
+    sudo = _write_exec(
+        tmp_path / "bin" / "fake-sudo",
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "sys.stdout.write('[sudo] password for ithiel: '); sys.stdout.flush()\n"
+        "sys.stdin.readline()\n"
+        f"print('\\n{_current_user()} is not in the sudoers file. This incident will be reported.')\n"
+        "sys.exit(1)\n",
+    )
+    monkeypatch.setenv("AURORA_TERMINAL_SU_BIN", str(su))
+    monkeypatch.setenv("AURORA_TERMINAL_SUDO_BIN", str(sudo))
+    monkeypatch.setenv("AURORA_TERMINAL_BOOTSTRAP_SCRIPT", str(script))
+
+    class Settings:
+        data_dir = tmp_path / "data"
+        db_path = tmp_path / "data" / "aurora.db"
+
+    settings = Settings()
+    terminal.start_bootstrap(
+        settings,
+        "local",
+        "127.0.0.1",
+        admin_user=_current_user(),
+        admin_password="right-password",
+        source="manual",
+        confirm=True,
+    )
+    deadline = time.time() + 10
+    state = terminal.read_bootstrap_state(settings)
+    while time.time() < deadline and state.get("state") not in {"finished", "failed"}:
+        time.sleep(0.05)
+        state = terminal.read_bootstrap_state(settings)
+    assert state["state"] == "failed", state
+    assert "not allowed to use sudo" in state.get("error", "")
+    assert "username or password was not correct" not in state.get("error", "")
+    assert "sudoers" in state.get("output", "")
+    assert state.get("step")
+
+
+def test_bootstrap_preflight_needs_no_password_and_names_the_real_problem(client, monkeypatch):
+    from aurora_services import terminal
+
+    monkeypatch.setattr(terminal, "_service_no_new_privs", lambda: True)
+    monkeypatch.setattr(terminal, "_groups_for_user", lambda name: ["sudo"])
+    response = client.get(f"{API}/terminal/bootstrap/preflight", params={"user": _current_user()})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    checks = {item["id"]: item for item in body["checks"]}
+    assert checks["no_new_privs"]["status"] == "fail"
+    assert "NoNewPrivileges" in checks["no_new_privs"]["fix"]
+    assert checks["admin_user"]["status"] == "ok"
+    assert body["ok"] is False
+    assert body["commands"][-1] == "sudo bash /tmp/aurora-update"
+    assert "over SSH" in body["ssh_note"]
+    assert "state" in body and "log" in body
+
+
 def test_cloudflare_worker_proxies_websockets_and_preserves_the_key_check():
     worker = (Path(__file__).resolve().parents[1] / "deploy" / "cloudflare" / "worker.js").read_text(encoding="utf-8")
     assert "const COOKIE = \"aurora_key\"" in worker
