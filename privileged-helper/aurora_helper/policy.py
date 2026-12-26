@@ -1259,7 +1259,8 @@ def _sudoers_text() -> str:
         user = "aurora"
     systemctl_bin = str(dest["systemctl_bin"])
     rollback = str(dest["local_sbin_dir"] / "aurora-privileged-rollback")
-    for value in (systemctl_bin, rollback):
+    update_bin = str(dest["local_bin_dir"] / "aurora-update")
+    for value in (systemctl_bin, rollback, update_bin):
         if not value.startswith("/") or re.search(r"\s", value):
             raise HelperError("sudoers_invalid", f"An update command path is not safe for sudoers: {value}")
     lines = [
@@ -1268,6 +1269,13 @@ def _sudoers_text() -> str:
         f"{user} ALL=(root) NOPASSWD: {systemctl_bin} --no-block restart aurora-helper.service",
         f"{user} ALL=(root) NOPASSWD: {rollback}",
         f"{user} ALL=(root) NOPASSWD: {rollback} *",
+        # The web terminal runs commands as aurora. This rule lets it run only
+        # the root-owned aurora-update script (and its two read-only modes)
+        # without a password. The script itself validates every argument.
+        f"{user} ALL=(root) NOPASSWD: {update_bin}",
+        f"{user} ALL=(root) NOPASSWD: {update_bin} --allow-downgrade",
+        f"{user} ALL=(root) NOPASSWD: {update_bin} --check",
+        f"{user} ALL=(root) NOPASSWD: {update_bin} --dry-run",
         "",
     ]
     return "\n".join(lines)
@@ -1293,7 +1301,7 @@ def _install_sudoers(dest: Path) -> str:
         if result.returncode != 0:
             tmp.unlink(missing_ok=True)
             detail = (result.stderr or result.stdout or "").strip()[:240]
-            raise HelperError("sudoers_invalid", f"visudo rejected the new restart rule: {detail}")
+            raise HelperError("sudoers_invalid", f"visudo rejected the new sudo rule: {detail}")
     os.replace(tmp, dest)
     return str(dest)
 

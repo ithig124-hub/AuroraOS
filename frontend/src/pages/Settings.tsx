@@ -1084,14 +1084,17 @@ export function Settings({
                         {updates.data.privileged.reason || "The installed helper is older than this Aurora version."}
                       </span>
                       <div className="stack" style={{ gap: 6, marginTop: 8 }}>
-                        <span className="tiny faint">Fix it once on the Pi with the terminal updater:</span>
+                        <span className="tiny faint">Open Aurora's Terminal page and run the one-time setup. No keyboard on the Pi is needed:</span>
                         <div className="row wrap" style={{ gap: 8, alignItems: "center" }}>
+                          <button className="btn btn-sm btn-primary" onClick={() => { window.location.hash = "#/terminal"; }}>
+                            <Icon name="terminal" size={13} /> Open Terminal
+                          </button>
                           <code className="mono small">{updates.data.privileged.fix || "sudo aurora-update"}</code>
                           <button className="btn btn-sm" onClick={() => void copyText(updates.data?.privileged?.fix || "sudo aurora-update", "Command")}>
                             <Icon name="save" size={13} /> {diagCopied === "Command" ? "Copied" : "Copy command"}
                           </button>
                         </div>
-                        <span className="tiny faint">If aurora-update is not installed yet, run the new release ZIP once with: sudo bash deploy/update.sh</span>
+                        <span className="tiny faint">Terminal → One-time setup asks for your Pi login once and installs the helper, units and sudo rule. After that, sudo aurora-update works from Terminal or SSH.</span>
                       </div>
                     </Callout>
                   </div>

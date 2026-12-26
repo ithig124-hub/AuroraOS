@@ -60,6 +60,7 @@ from .routes import (
     storage,
     system,
     tasks,
+    terminal as terminal_routes,
     timeline,
     updates,
     weather,
@@ -325,7 +326,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         timeline.router, reminders.router,
         knowledge.router, memory_routes.router, workshop.router, hub.router, sport.router,
         network.router, living.router, services.router, local_model_routes.router,
-        updates.router, gdrive_routes.router,
+        updates.router, gdrive_routes.router, terminal_routes.router,
     ):
         app.include_router(router, prefix=API_PREFIX)
     # Chronicle v1 already carries its full /api/chronicle/v1 prefix.

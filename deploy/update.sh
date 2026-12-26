@@ -315,6 +315,12 @@ if [ -n "$SYSTEMCTL_BIN" ] && [ -d "$(dirname "$SUDOERS_FILE")" ]; then
     printf '%s ALL=(root) NOPASSWD: %s --no-block restart aurora-helper.service\n' "$APP_USER" "$SYSTEMCTL_BIN"
     printf '%s ALL=(root) NOPASSWD: %s\n' "$APP_USER" "$ROLLBACK_BIN"
     printf '%s ALL=(root) NOPASSWD: %s *\n' "$APP_USER" "$ROLLBACK_BIN"
+    # The web terminal runs as aurora. Allow only the root-owned aurora-update
+    # script (and its read-only modes) so sudo aurora-update works from there.
+    printf '%s ALL=(root) NOPASSWD: %s/aurora-update\n' "$APP_USER" "$LOCAL_BIN_DIR"
+    printf '%s ALL=(root) NOPASSWD: %s/aurora-update --allow-downgrade\n' "$APP_USER" "$LOCAL_BIN_DIR"
+    printf '%s ALL=(root) NOPASSWD: %s/aurora-update --check\n' "$APP_USER" "$LOCAL_BIN_DIR"
+    printf '%s ALL=(root) NOPASSWD: %s/aurora-update --dry-run\n' "$APP_USER" "$LOCAL_BIN_DIR"
   } > "$TMP_RULE"
   if command -v visudo >/dev/null 2>&1 && ! visudo -cf "$TMP_RULE" >/dev/null 2>&1; then
     rm -f "$TMP_RULE"

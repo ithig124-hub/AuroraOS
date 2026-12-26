@@ -16,7 +16,7 @@ export type PageId =
   | "engineering" | "sports" | "music"
   | "xander" | "start" | "vault" | "apps" | "daily" | "observatory"
   | "storage" | "backups" | "automation" | "notebook" | "focus" | "utilities" | "nature" | "settings"
-  | "knowledge" | "memory" | "workshop" | "hub" | "network" | "sporttracker" | "chronicle" | "gdrive";
+  | "knowledge" | "memory" | "workshop" | "hub" | "network" | "sporttracker" | "chronicle" | "gdrive" | "terminal";
 
 export const NAV: { id: PageId; label: string; icon: IconName; group: string; hint: string }[] = [
   { id: "home", label: "Home", icon: "home", group: "Live", hint: "Dashboard" },
@@ -51,6 +51,7 @@ export const NAV: { id: PageId; label: string; icon: IconName; group: string; hi
   { id: "network", label: "Network", icon: "wifi", group: "System", hint: "Devices on this network" },
   { id: "chronicle", label: "Chronicle", icon: "archive", group: "Live", hint: "Phone auto-connect status" },
   { id: "gdrive", label: "Google Drive", icon: "cloud", group: "Live", hint: "Upload to CHILLDRIVE" },
+  { id: "terminal", label: "Terminal", icon: "terminal", group: "System", hint: "Shell on the Pi and updates" },
 ];
 
 /* The factory layout for the dock. Settings → Sidebar replaces it with

@@ -132,12 +132,24 @@ export default {
       return json({ error: { code: "aurora_offline", message: "Aurora is not reachable through its tunnel right now. Check the Pi and try again." } }, 503);
     }
     const upstream = target.replace(/\/$/, "") + url.pathname + url.search;
+    const clientIp = request.headers.get("cf-connecting-ip") || "";
     const headers = new Headers(request.headers);
     headers.delete("host");
     headers.delete("cf-connecting-ip");
     headers.delete("cf-ray");
     headers.set("x-aurora-remote", "1");
     headers.set("x-aurora-key", supplied);
+    if (clientIp) headers.set("x-aurora-client-ip", clientIp);
+    const isWebSocket = (request.headers.get("upgrade") || "").toLowerCase() === "websocket";
+    if (isWebSocket) {
+      // A 101 response carries the WebSocket in response.webSocket. Return it
+      // directly; wrapping it in a new Response without that field throws.
+      try {
+        return await fetch(upstream, { method: "GET", headers });
+      } catch (error) {
+        return json({ error: { code: "aurora_unreachable", message: "Aurora did not answer through its tunnel. Try again in a moment." } }, 502);
+      }
+    }
     const init = { method: request.method, headers, redirect: "manual" };
     if (!["GET", "HEAD"].includes(request.method)) init.body = request.body;
     let response;
@@ -146,10 +158,7 @@ export default {
     } catch (error) {
       return json({ error: { code: "aurora_unreachable", message: "Aurora did not answer through its tunnel. Try again in a moment." } }, 502);
     }
-    return new Response(response.body, {
-      status: response.status,
-      statusText: response.statusText,
-      headers: response.headers,
-    });
+    // new Response(body, response) keeps status, headers and cf properties.
+    return new Response(response.body, response);
   },
 };

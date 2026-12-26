@@ -4,6 +4,7 @@ import App from "./App";
 import { ToastProvider } from "./components/ui";
 import "./styles.css";
 import "./pages.css";
+import "./terminal.css";
 import "./command.css";
 import "./odyssey.css";
 
