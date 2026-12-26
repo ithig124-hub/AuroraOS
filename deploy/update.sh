@@ -285,6 +285,7 @@ chmod -R go-w "$DEPLOY_DIR"
 # rollback command only reads the root-owned backups made by aurora-helper.
 install -m 0755 "$REPO_ROOT/deploy/aurora-update.sh" "$LOCAL_BIN_DIR/aurora-update"
 install -m 0755 "$REPO_ROOT/deploy/aurora-privileged-rollback.sh" "$ROLLBACK_BIN"
+install -m 0755 "$REPO_ROOT/deploy/aurora-remote.sh" "$LOCAL_SBIN_DIR/aurora-remote"
 install -m 0644 "$REPO_ROOT/README.md" "$APP_DIR/README.md"
 install -m 0644 "$REPO_ROOT/backend/requirements.txt" "$APP_DIR/requirements.txt"
 install -m 0644 "$REPO_ROOT/VERSION" "$APP_DIR/VERSION"
@@ -315,6 +316,9 @@ if [ -n "$SYSTEMCTL_BIN" ] && [ -d "$(dirname "$SUDOERS_FILE")" ]; then
     printf '%s ALL=(root) NOPASSWD: %s --no-block restart aurora-helper.service\n' "$APP_USER" "$SYSTEMCTL_BIN"
     printf '%s ALL=(root) NOPASSWD: %s\n' "$APP_USER" "$ROLLBACK_BIN"
     printf '%s ALL=(root) NOPASSWD: %s *\n' "$APP_USER" "$ROLLBACK_BIN"
+    # Remote Access page: the fixed root-owned script turns the tunnel on/off.
+    # It takes no arguments and needs no Cloudflare API token.
+    printf '%s ALL=(root) NOPASSWD: %s/aurora-remote\n' "$APP_USER" "$LOCAL_SBIN_DIR"
     # The web terminal runs as aurora. Allow only the root-owned aurora-update
     # script (and its read-only modes) so sudo aurora-update works from there.
     printf '%s ALL=(root) NOPASSWD: %s/aurora-update\n' "$APP_USER" "$LOCAL_BIN_DIR"

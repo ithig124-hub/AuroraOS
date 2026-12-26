@@ -6,9 +6,15 @@ remote key: the ``X-Aurora-Key`` header (Chronicle) or the ``aurora_key``
 cookie (a web browser that entered the key once on the login page).
 
 Local requests (direct LAN address, no Cloudflare headers) are untouched, so
-the home experience stays the same. The tunnel script writes the URL and key
-to ``<data_dir>/remote-access.json`` and the key is also read from the
-``AURORA_REMOTE_KEY`` environment variable.
+the home experience stays the same. The tunnel setup writes the URL and key
+to ``<data_dir>/remote-access.json``. The Remote Access page can also save the
+Worker URL and key there and turn the tunnel on or off; turning it off creates
+``<data_dir>/remote-access.off`` so remote requests are refused at once even
+before the tunnel service stops.
+
+The Cloudflare API token is used only by ``deploy/cloudflare-tunnel.sh`` for
+the one-time Worker/KV deployment. Aurora never stores it. After setup the Pi
+only stores the remote URL and key; no Cloudflare token is needed on the Pi.
 """
 
 from __future__ import annotations
@@ -17,8 +23,12 @@ import hmac
 import html
 import json
 import os
+import re
+import shutil
+import subprocess
+import time
 from pathlib import Path
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from starlette.requests import Request
@@ -26,6 +36,9 @@ from starlette.requests import Request
 COOKIE_NAME = "aurora_key"
 HEADER_NAME = "x-aurora-key"
 LOGIN_PATH = "/remote-login"
+REMOTE_SCRIPT_DEFAULT = "/usr/local/sbin/aurora-remote"
+KEY_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
+HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 
 
 def _state_file(settings) -> Path:
@@ -33,6 +46,14 @@ def _state_file(settings) -> Path:
     if override:
         return Path(override)
     return Path(settings.data_dir) / "remote-access.json"
+
+
+def _disabled_file(settings) -> Path:
+    override = (os.environ.get("AURORA_REMOTE_OFF_FILE") or "").strip()
+    if override:
+        return Path(override)
+    state = _state_file(settings)
+    return state.with_name("remote-access.off")
 
 
 def _read_file(settings) -> dict:
@@ -43,12 +64,44 @@ def _read_file(settings) -> dict:
     return payload if isinstance(payload, dict) else {}
 
 
+def _write_state_file(settings, payload: dict) -> None:
+    path = _state_file(settings)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.new-{os.getpid()}")
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+def is_disabled(settings) -> bool:
+    try:
+        return _disabled_file(settings).exists()
+    except OSError:
+        return False
+
+
 def status(settings) -> dict:
     stored = _read_file(settings)
-    key = (os.environ.get("AURORA_REMOTE_KEY") or str(stored.get("key") or "")).strip()
-    url = (os.environ.get("AURORA_REMOTE_URL") or str(stored.get("url") or "")).strip().rstrip("/")
+    disabled = is_disabled(settings)
+    # A key or URL saved by the Remote Access page wins over an old environment
+    # value; the environment stays as the fallback for older setups and tests.
+    key = (str(stored.get("key") or "") or os.environ.get("AURORA_REMOTE_KEY") or "").strip()
+    url = (str(stored.get("url") or "") or os.environ.get("AURORA_REMOTE_URL") or "").strip().rstrip("/")
     provider = str(stored.get("provider") or ("cloudflare" if url else "")).strip()
-    return {"enabled": bool(key), "url": url, "key": key, "provider": provider}
+    has_credentials = bool(key and url)
+    enabled = bool(key) and not disabled
+    return {
+        "enabled": enabled,
+        "configured": has_credentials and not disabled,
+        "has_credentials": has_credentials,
+        "disabled": disabled,
+        "url": url,
+        "key": key,
+        "provider": provider,
+    }
 
 
 def public(settings) -> dict:
@@ -56,7 +109,8 @@ def public(settings) -> dict:
     state = status(settings)
     return {
         "enabled": state["enabled"],
-        "configured": bool(state["enabled"] and state["url"]),
+        "configured": state["configured"],
+        "disabled": state["disabled"],
         "url": state["url"],
         "provider": state["provider"],
     }
@@ -83,6 +137,173 @@ def valid_key(candidate: str, settings) -> bool:
     if not expected or not candidate:
         return False
     return hmac.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8"))
+
+
+def validate_url(value: str) -> str:
+    raw = (value or "").strip()
+    if not raw or len(raw) > 250:
+        raise ValueError("Type the https address of your Aurora remote Worker, for example https://aurora-home.example.workers.dev.")
+    try:
+        parsed = urlsplit(raw)
+        port = parsed.port
+    except ValueError:
+        raise ValueError("That remote address is not a valid https address.") from None
+    if parsed.scheme != "https":
+        raise ValueError("The remote address must start with https://.")
+    host = (parsed.hostname or "").lower()
+    if not host or "." not in host or not HOST_RE.match(host):
+        raise ValueError("Type a public https hostname, for example https://aurora-home.example.workers.dev.")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path not in ("", "/"):
+        raise ValueError("Use only the https address, with no path, query or sign-in details.")
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("The remote address has an invalid port.")
+    return f"https://{host}" + (f":{port}" if port else "")
+
+
+def validate_key(value: str) -> str:
+    key = (value or "").strip()
+    if not KEY_RE.match(key):
+        raise ValueError("The remote key must be 16 to 128 letters, digits, dash or underscore characters.")
+    return key
+
+
+def _now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def write_config(settings, url: str, key: str, provider: str = "") -> dict:
+    """Save the Worker URL and remote key, and turn remote access on."""
+    clean_url = validate_url(url)
+    clean_key = validate_key(key)
+    if not provider:
+        provider = "cloudflare-worker" if clean_url.endswith(".workers.dev") else "cloudflare-tunnel"
+    _write_state_file(
+        settings,
+        {
+            "url": clean_url,
+            "key": clean_key,
+            "provider": provider,
+            "updatedAt": _now(),
+        },
+    )
+    try:
+        _disabled_file(settings).unlink(missing_ok=True)
+    except OSError:
+        pass
+    return status(settings)
+
+
+def set_enabled(settings, enabled: bool) -> dict:
+    """Turn remote access on (needs saved URL and key) or off."""
+    if enabled:
+        state = status(settings)
+        if not state["has_credentials"]:
+            raise ValueError("Connect this Pi to the Cloudflare Worker first: save the remote address and remote key.")
+        try:
+            _disabled_file(settings).unlink(missing_ok=True)
+        except OSError:
+            pass
+    else:
+        path = _disabled_file(settings)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"disabled {_now()}\n", encoding="utf-8")
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    return status(settings)
+
+
+def apply_bin() -> str:
+    return (os.environ.get("AURORA_REMOTE_APPLY_BIN") or REMOTE_SCRIPT_DEFAULT).strip() or REMOTE_SCRIPT_DEFAULT
+
+
+def _remote_sudo_bin() -> str:
+    return (
+        os.environ.get("AURORA_REMOTE_SUDO_BIN")
+        or os.environ.get("AURORA_TERMINAL_SUDO_BIN")
+        or shutil.which("sudo")
+        or "/usr/bin/sudo"
+    ).strip()
+
+
+def apply_tunnel(settings, timeout: int = 180) -> dict:
+    """Ask the narrow root helper to start or stop the cloudflared tunnel.
+
+    The Cloudflare API token is not used here and is never stored on the Pi.
+    The helper only reads the saved URL/key and a local off flag.
+    """
+    binary = Path(apply_bin())
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        return {
+            "ok": False,
+            "available": False,
+            "message": "The remote access helper is not installed yet. Finish the 1.0.16 update first.",
+        }
+    sudo = _remote_sudo_bin()
+    try:
+        result = subprocess.run(
+            [sudo, "-n", str(binary)],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            shell=False,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "ok": False,
+            "available": True,
+            "exit_code": -1,
+            "message": "The tunnel command took too long. Check journalctl -u aurora-tunnel on the Pi.",
+        }
+    except OSError as exc:
+        return {
+            "ok": False,
+            "available": True,
+            "exit_code": -1,
+            "message": f"The tunnel command could not start: {exc}",
+        }
+    output = (result.stderr or result.stdout or "").strip()
+    return {
+        "ok": result.returncode == 0,
+        "available": True,
+        "exit_code": result.returncode,
+        "message": "Remote access tunnel applied." if result.returncode == 0 else (output[-300:] or f"The helper stopped with exit code {result.returncode}."),
+    }
+
+
+def tunnel_active() -> bool | None:
+    """Best-effort reading of aurora-tunnel.service; None means unknown."""
+    tool = shutil.which("systemctl")
+    if not tool:
+        return None
+    try:
+        result = subprocess.run(
+            [tool, "is-active", "aurora-tunnel.service"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            shell=False,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return (result.stdout or "").strip() == "active" or result.returncode == 0
+
+
+def admin_status(settings) -> dict:
+    """Everything the Remote Access page needs. The caller already has access."""
+    state = status(settings)
+    binary = Path(apply_bin())
+    return {
+        **state,
+        "tunnel_active": tunnel_active(),
+        "apply_available": binary.is_file() and os.access(binary, os.X_OK),
+        "remote_login_path": LOGIN_PATH,
+        "workers_dev": state["url"].endswith(".workers.dev"),
+        "no_token_needed": True,
+    }
 
 
 def _wants_json(request: Request) -> bool:
@@ -122,6 +343,28 @@ font-weight:600;font-size:1rem;cursor:pointer}}
     return HTMLResponse(body, status_code=status_code, headers={"Cache-Control": "no-store"})
 
 
+def _remote_refusal(settings, request: Request, wants_json: bool) -> JSONResponse | HTMLResponse:
+    state = status(settings)
+    if state["disabled"]:
+        code = "remote_disabled"
+        message = "Remote access is turned off in Aurora. Turn it on from the Remote Access page on the home network."
+        status_code = 503
+    else:
+        code = "remote_not_configured"
+        message = (
+            "Remote access is not set up on Aurora yet. Run deploy/cloudflare-tunnel.sh on the Pi, "
+            "then try again."
+        )
+        status_code = 503
+    if wants_json:
+        return JSONResponse(
+            {"error": {"code": code, "message": message}},
+            status_code=status_code,
+            headers={"Cache-Control": "no-store"},
+        )
+    return _login_page(message, status_code=status_code)
+
+
 def guard(request: Request, settings) -> JSONResponse | HTMLResponse | None:
     """Return a refusal for remote traffic without the key, or None to pass."""
     if not request_is_remote(request):
@@ -129,18 +372,8 @@ def guard(request: Request, settings) -> JSONResponse | HTMLResponse | None:
     if request.url.path == LOGIN_PATH:
         return None
     state = status(settings)
-    if not state["enabled"]:
-        message = (
-            "Remote access is not set up on Aurora yet. Run deploy/cloudflare-tunnel.sh on the Pi, "
-            "then try again."
-        )
-        if _wants_json(request):
-            return JSONResponse(
-                {"error": {"code": "remote_not_configured", "message": message}},
-                status_code=503,
-                headers={"Cache-Control": "no-store"},
-            )
-        return _login_page(message, status_code=503)
+    if state["disabled"] or not state["enabled"]:
+        return _remote_refusal(settings, request, _wants_json(request))
     candidate = request.headers.get(HEADER_NAME) or request.cookies.get(COOKIE_NAME) or ""
     if valid_key(candidate, settings):
         return None
@@ -154,7 +387,7 @@ def guard(request: Request, settings) -> JSONResponse | HTMLResponse | None:
     return _login_page(message, status_code=401)
 
 
-async def login(request: Request, settings) -> HTMLResponse | RedirectResponse:
+async def login(request: Request, settings) -> HTMLResponse | RedirectResponse | JSONResponse:
     """GET shows the key form; POST sets the signed-in cookie."""
     if request.method == "GET":
         return _login_page("", status_code=200)
@@ -168,7 +401,13 @@ async def login(request: Request, settings) -> HTMLResponse | RedirectResponse:
     else:
         key = (parse_qs(raw).get("key") or [""])[0]
     key = key.strip() or request.query_params.get("key", "").strip()
-    if not status(settings)["enabled"]:
+    state = status(settings)
+    if state["disabled"]:
+        return _login_page(
+            "Remote access is turned off in Aurora. Turn it on from the Remote Access page on the home network.",
+            status_code=503,
+        )
+    if not state["enabled"]:
         return _login_page("Remote access is not set up on Aurora yet.", status_code=503)
     if not valid_key(key, settings):
         return _login_page("That key is not correct. Check the remote key on the Pi and try again.", status_code=401)

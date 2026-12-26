@@ -18,7 +18,7 @@ import pytest
 from aurora_helper import policy
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "1.0.15"
+VERSION = "1.0.16"
 
 
 def _write(path: Path, text: str, mode: int = 0o644) -> None:
@@ -51,6 +51,8 @@ def _stage_release(data_dir: Path, version: str = VERSION) -> Path:
     _write(staging / "deploy" / "aurora-update.sh", "#!/usr/bin/env bash\nset -euo pipefail\necho fake terminal update\n", 0o644)
     real_rollback = (ROOT / "deploy" / "aurora-privileged-rollback.sh").read_text(encoding="utf-8")
     _write(staging / "deploy" / "aurora-privileged-rollback.sh", real_rollback, 0o644)
+    real_remote = (ROOT / "deploy" / "aurora-remote.sh").read_text(encoding="utf-8")
+    _write(staging / "deploy" / "aurora-remote.sh", real_remote, 0o644)
     _write(staging / "deploy" / "aurora-api.service", "[Unit]\nDescription=new api unit\n")
     _write(staging / "deploy" / "aurora-helper.service", "[Unit]\nDescription=new helper unit\n")
     _write(staging / "deploy" / "avahi" / "aurora-chronicle.service", "new avahi unit\n")
@@ -169,7 +171,7 @@ def test_privileged_update_installs_helper_units_scripts_sudoers_and_backup(upda
     assert not (update_env.helper_dir / "old_marker.txt").exists()
     assert stat.S_IMODE(launcher.stat().st_mode) == 0o755
     assert stat.S_IMODE((update_env.helper_dir / "aurora_helper" / "policy.py").stat().st_mode) == 0o644
-    assert '__version__ = "1.0.15"' in (update_env.helper_dir / "aurora_helper" / "__init__.py").read_text(encoding="utf-8")
+    assert '__version__ = "1.0.16"' in (update_env.helper_dir / "aurora_helper" / "__init__.py").read_text(encoding="utf-8")
 
     # Deploy scripts and update commands are installed root-owned by the helper.
     assert "fake update" in (update_env.deploy_dir / "update.sh").read_text(encoding="utf-8")
@@ -180,6 +182,8 @@ def test_privileged_update_installs_helper_units_scripts_sudoers_and_backup(upda
     assert stat.S_IMODE((update_env.local_bin / "aurora-update").stat().st_mode) == 0o755
     rollback_bin = update_env.local_sbin / "aurora-privileged-rollback"
     assert rollback_bin.exists() and stat.S_IMODE(rollback_bin.stat().st_mode) == 0o755
+    remote_bin = update_env.local_sbin / "aurora-remote"
+    assert remote_bin.exists() and stat.S_IMODE(remote_bin.stat().st_mode) == 0o755
 
     # Units, avahi unit and sudoers are updated.
     assert "new api unit" in (update_env.unit_dir / "aurora-api.service").read_text(encoding="utf-8")
@@ -190,6 +194,7 @@ def test_privileged_update_installs_helper_units_scripts_sudoers_and_backup(upda
     assert "restart aurora-helper.service" in sudoers
     assert str(rollback_bin) in sudoers
     assert str(rollback_bin) + " *" in sudoers
+    assert str(remote_bin) in sudoers
     assert str(update_env.local_bin / "aurora-update") in sudoers
     assert "aurora-update --allow-downgrade" in sudoers
     assert "aurora-update --check" in sudoers
@@ -244,6 +249,7 @@ def test_shell_rollback_script_restores_helper_units_and_scripts(update_env):
     assert "old helper unit" in (update_env.unit_dir / "aurora-helper.service").read_text(encoding="utf-8")
     assert not (update_env.local_bin / "aurora-update").exists()
     assert not (update_env.local_sbin / "aurora-privileged-rollback").exists()
+    assert not (update_env.local_sbin / "aurora-remote").exists()
     assert "old avahi unit" in (update_env.avahi_dir / "aurora-chronicle.service").read_text(encoding="utf-8")
     assert "restart aurora-helper.service" not in update_env.sudoers.read_text(encoding="utf-8")
     assert "restart aurora-api.service" in update_env.sudoers.read_text(encoding="utf-8")
@@ -264,7 +270,7 @@ def test_shell_rollback_script_restores_helper_units_and_scripts(update_env):
 
 def test_privileged_update_rejects_staging_outside_update_work_folder(update_env):
     staging = _stage_release(update_env.data_dir)
-    outside = update_env.tmp / "elsewhere" / "aurora-1.0.15"
+    outside = update_env.tmp / "elsewhere" / "aurora-1.0.16"
     import shutil
 
     shutil.copytree(staging, outside)
@@ -394,14 +400,15 @@ def test_deploy_wiring_installs_full_update_paths_and_scripts_parse():
     for text in (update, install):
         assert "deploy/aurora-update.sh" in text and "aurora-update" in text
         assert "deploy/aurora-privileged-rollback.sh" in text
+        assert "deploy/aurora-remote.sh" in text and "aurora-remote" in text
         assert "restart aurora-helper.service" in text
         assert "/aurora-update" in text
     assert "sudo aurora-update" in terminal
     assert "deploy/update.sh" in terminal
     assert "sha256sum -c" in terminal
-    for relative in ("deploy/update.sh", "deploy/install.sh", "deploy/aurora-update.sh", "deploy/aurora-privileged-rollback.sh"):
+    for relative in ("deploy/update.sh", "deploy/install.sh", "deploy/aurora-update.sh", "deploy/aurora-privileged-rollback.sh", "deploy/aurora-remote.sh"):
         proc = subprocess.run(["bash", "-n", str(ROOT / relative)], capture_output=True, text=True)
         assert proc.returncode == 0, f"{relative}: {proc.stderr}"
-    for relative in ("deploy/update.sh", "deploy/aurora-update.sh", "deploy/aurora-privileged-rollback.sh"):
+    for relative in ("deploy/update.sh", "deploy/aurora-update.sh", "deploy/aurora-privileged-rollback.sh", "deploy/aurora-remote.sh"):
         assert stat.S_IMODE((ROOT / relative).stat().st_mode) & 0o111, f"{relative} must be executable"
-    assert "1.0.15" in (ROOT / "privileged-helper" / "aurora_helper" / "__init__.py").read_text(encoding="utf-8")
+    assert "1.0.16" in (ROOT / "privileged-helper" / "aurora_helper" / "__init__.py").read_text(encoding="utf-8")

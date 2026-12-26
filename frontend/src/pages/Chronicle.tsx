@@ -468,13 +468,17 @@ export function Chronicle() {
             <p className="tiny faint chron-foot">
               Type this address and key once in Chronicle: Settings → Remote access. Pairing on the home Wi-Fi
               saves them on the phone automatically. At home Chronicle uses the local address; away it uses this
-              https address. Keep the key private.
+              https address. Keep the key private. Open Remote Access to turn it on or off.
             </p>
+            <a className="btn btn-sm" href="#/remote-access" style={{ marginTop: 8 }}>
+              <Icon name="cloud" size={13} /> Open Remote Access
+            </a>
           </>
         ) : (
           <p className="tiny faint chron-foot">
-            Run <code className="mono">sudo bash deploy/cloudflare-tunnel.sh --api-token &lt;TOKEN&gt;</code> on the Pi to
-            create a stable https address protected by a remote key. See docs/remote-access.md.
+            Open <a href="#/remote-access">Remote Access</a> to connect this Pi to the Cloudflare Worker and turn it on.
+            The Worker and KV store are created once with <code className="mono">deploy/cloudflare-tunnel.sh</code>.
+            See docs/remote-access.md.
           </p>
         )}
       </section>

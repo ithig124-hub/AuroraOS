@@ -84,7 +84,8 @@ def test_terminal_status_hides_setup_when_helper_and_sudo_are_ready(client, monk
     assert body["sudo_update_ready"] is True
     assert body["privileged"]["helper_version"] == "1.0.15"
     assert update_bin.exists() and monkeypatch_tmp is not None
-    assert terminal.BOOTSTRAP_URL.endswith("/v1.0.15/deploy/aurora-update.sh")
+    assert terminal.BOOTSTRAP_URL.endswith("/deploy/aurora-update.sh")
+    assert terminal.BOOTSTRAP_URL.endswith(f"/v{terminal.APP_VERSION}/deploy/aurora-update.sh")
 
 
 def test_remote_terminal_requests_require_the_remote_key(client, monkeypatch):

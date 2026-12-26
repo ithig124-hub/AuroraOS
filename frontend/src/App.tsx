@@ -18,6 +18,7 @@ import { Daily } from "./pages/Daily";
 import { Xander } from "./pages/Xander";
 import { Settings } from "./pages/Settings";
 import { Terminal } from "./pages/Terminal";
+import { RemoteAccess } from "./pages/RemoteAccess";
 import { Command } from "./pages/Command";
 import { Projects } from "./pages/Projects";
 import { Tasks } from "./pages/Tasks";
@@ -69,7 +70,7 @@ const PAGES = new Set<PageId>([
   "xander", "start", "vault", "apps", "daily", "observatory", "storage", "backups",
   "automation", "notebook", "focus", "utilities", "nature", "settings",
   "knowledge", "memory", "workshop", "hub", "network", "sporttracker", "chronicle", "gdrive",
-  "terminal",
+  "terminal", "remote-access",
 ]);
 
 function readHash(): PageId {
@@ -217,6 +218,7 @@ export default function App() {
       case "chronicle": return <Chronicle />;
       case "gdrive": return <GoogleDrive />;
       case "terminal": return <Terminal />;
+      case "remote-access": return <RemoteAccess />;
       case "engineering": return <Engineering navigate={navigate} />;
       case "sports": return <Sports navigate={navigate} />;
       case "sporttracker": return <SportsTracker />;

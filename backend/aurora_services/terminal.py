@@ -879,6 +879,8 @@ def ws_authorize(websocket, settings: Settings) -> tuple[bool, str, str]:
     """
     if remote_access.request_is_remote(websocket):
         state = remote_access.status(settings)
+        if state.get("disabled"):
+            return False, "remote_disabled", "Remote access is turned off in Aurora."
         if not state["enabled"]:
             return False, "remote_not_configured", "Remote access is not set up on Aurora yet."
         candidate = (

@@ -16,7 +16,7 @@ export type PageId =
   | "engineering" | "sports" | "music"
   | "xander" | "start" | "vault" | "apps" | "daily" | "observatory"
   | "storage" | "backups" | "automation" | "notebook" | "focus" | "utilities" | "nature" | "settings"
-  | "knowledge" | "memory" | "workshop" | "hub" | "network" | "sporttracker" | "chronicle" | "gdrive" | "terminal";
+  | "knowledge" | "memory" | "workshop" | "hub" | "network" | "sporttracker" | "chronicle" | "gdrive" | "terminal" | "remote-access";
 
 export const NAV: { id: PageId; label: string; icon: IconName; group: string; hint: string }[] = [
   { id: "home", label: "Home", icon: "home", group: "Live", hint: "Dashboard" },
@@ -52,6 +52,7 @@ export const NAV: { id: PageId; label: string; icon: IconName; group: string; hi
   { id: "chronicle", label: "Chronicle", icon: "archive", group: "Live", hint: "Phone auto-connect status" },
   { id: "gdrive", label: "Google Drive", icon: "cloud", group: "Live", hint: "Upload to CHILLDRIVE" },
   { id: "terminal", label: "Terminal", icon: "terminal", group: "System", hint: "Shell on the Pi and updates" },
+  { id: "remote-access", label: "Remote Access", icon: "cloud", group: "System", hint: "Cloudflare tunnel, remote key and pairing" },
 ];
 
 /* The factory layout for the dock. Settings → Sidebar replaces it with

@@ -929,6 +929,7 @@ UPDATE_DEPLOY_REQUIRED = (
     "deploy/update.sh",
     "deploy/aurora-update.sh",
     "deploy/aurora-privileged-rollback.sh",
+    "deploy/aurora-remote.sh",
     "deploy/aurora-api.service",
     "deploy/aurora-helper.service",
 )
@@ -1259,8 +1260,9 @@ def _sudoers_text() -> str:
         user = "aurora"
     systemctl_bin = str(dest["systemctl_bin"])
     rollback = str(dest["local_sbin_dir"] / "aurora-privileged-rollback")
+    remote_bin = str(dest["local_sbin_dir"] / "aurora-remote")
     update_bin = str(dest["local_bin_dir"] / "aurora-update")
-    for value in (systemctl_bin, rollback, update_bin):
+    for value in (systemctl_bin, rollback, remote_bin, update_bin):
         if not value.startswith("/") or re.search(r"\s", value):
             raise HelperError("sudoers_invalid", f"An update command path is not safe for sudoers: {value}")
     lines = [
@@ -1269,6 +1271,11 @@ def _sudoers_text() -> str:
         f"{user} ALL=(root) NOPASSWD: {systemctl_bin} --no-block restart aurora-helper.service",
         f"{user} ALL=(root) NOPASSWD: {rollback}",
         f"{user} ALL=(root) NOPASSWD: {rollback} *",
+        # The Remote Access page turns the Cloudflare tunnel on or off through
+        # this fixed root-owned script. It takes no arguments and uses only
+        # the URL and key saved in Aurora's data directory; no Cloudflare API
+        # token is stored or accepted here.
+        f"{user} ALL=(root) NOPASSWD: {remote_bin}",
         # The web terminal runs commands as aurora. This rule lets it run only
         # the root-owned aurora-update script (and its two read-only modes)
         # without a password. The script itself validates every argument.
@@ -1359,6 +1366,7 @@ def op_update_apply(ctx: Context, params: dict, peer: str = "") -> dict:
         {"key": "unit_helper", "dest": dest["unit_dir"] / "aurora-helper.service", "kind": "file"},
         {"key": "aurora_update", "dest": dest["local_bin_dir"] / "aurora-update", "kind": "file"},
         {"key": "rollback_bin", "dest": dest["local_sbin_dir"] / "aurora-privileged-rollback", "kind": "file"},
+        {"key": "remote_bin", "dest": dest["local_sbin_dir"] / "aurora-remote", "kind": "file"},
         {"key": "sudoers", "dest": dest["sudoers"], "kind": "file"},
     ]
     avahi_source: Path | None = None
@@ -1397,6 +1405,7 @@ def op_update_apply(ctx: Context, params: dict, peer: str = "") -> dict:
         changed.append(_install_file(_staged_file(staging, "deploy/aurora-helper.service"), dest["unit_dir"] / "aurora-helper.service", 0o644))
         changed.append(_install_file(_staged_file(staging, "deploy/aurora-update.sh"), dest["local_bin_dir"] / "aurora-update", 0o755))
         changed.append(_install_file(_staged_file(staging, "deploy/aurora-privileged-rollback.sh"), dest["local_sbin_dir"] / "aurora-privileged-rollback", 0o755))
+        changed.append(_install_file(_staged_file(staging, "deploy/aurora-remote.sh"), dest["local_sbin_dir"] / "aurora-remote", 0o755))
         if avahi_source is not None:
             changed.append(_install_file(avahi_source, avahi_target, 0o644))
         changed.append(_install_sudoers(dest["sudoers"]))

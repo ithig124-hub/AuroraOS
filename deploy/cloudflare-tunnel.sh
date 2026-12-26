@@ -5,12 +5,22 @@
 #
 #   Worker mode (default, no domain needed):
 #     sudo bash deploy/cloudflare-tunnel.sh --api-token <TOKEN>
+#     or set CF_API_TOKEN in the environment instead of putting it in argv.
 #     Deploys a small Worker "aurora-home" (or --worker NAME) in your Cloudflare
 #     account, with a KV store and the remote key. The stable address is
 #     https://aurora-home.<your-subdomain>.workers.dev. The Pi runs cloudflared
 #     as a quick tunnel and publishes its current tunnel URL to the Worker, so
 #     the phone address never changes.
 #     Token scopes: Workers Scripts:Edit, Workers KV Storage:Edit, Account:Read.
+#     The API token is used only for this deployment and is never written to
+#     disk by this script or by Aurora.
+#
+#   Worker-only mode (from any Linux machine, no root or systemd needed):
+#     CF_API_TOKEN=... bash deploy/cloudflare-tunnel.sh --worker-only --account-id <ID>
+#     Creates/updates only the Worker and its KV store (one KV key: target),
+#     then prints the Worker URL and a new remote key. Use that URL and key in
+#     Aurora's Remote Access page on the Pi. It does not touch cloudflared,
+#     systemd, or any update bucket or other Worker.
 #
 #   Named tunnel mode (you have a domain on Cloudflare):
 #     sudo bash deploy/cloudflare-tunnel.sh --tunnel-token <TOKEN> --url https://aurora.example.com
@@ -32,6 +42,7 @@ APP_USER="${AURORA_SERVICE_USER:-aurora}"
 DATA_DIR="${AURORA_DATA_DIR:-/var/lib/aurora}"
 DROPIN_DIR=/etc/systemd/system/aurora-api.service.d
 WORKER_NAME="aurora-home"
+WORKER_ONLY=0
 KEY=""
 API_TOKEN="${CF_API_TOKEN:-}"
 ACCOUNT_ID=""
@@ -49,6 +60,7 @@ while [ "$#" -gt 0 ]; do
     --api-token) API_TOKEN="${2:-}"; shift 2 ;;
     --account-id) ACCOUNT_ID="${2:-}"; shift 2 ;;
     --worker) WORKER_NAME="${2:-}"; shift 2 ;;
+    --worker-only) WORKER_ONLY=1; shift ;;
     --tunnel-token) TUNNEL_TOKEN="${2:-}"; shift 2 ;;
     --url) PUBLIC_URL="${2:-}"; shift 2 ;;
     --key) KEY="${2:-}"; shift 2 ;;
@@ -58,12 +70,14 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-[ "$(uname -s)" = "Linux" ] || fail "This script runs on the Orange Pi (Linux)."
-[ "$(id -u)" -eq 0 ] || fail "Run as root: sudo bash deploy/cloudflare-tunnel.sh ..."
-command -v systemctl >/dev/null || fail "systemd is required."
+if [ "$WORKER_ONLY" -eq 0 ]; then
+  [ "$(uname -s)" = "Linux" ] || fail "This script runs on the Orange Pi (Linux)."
+  [ "$(id -u)" -eq 0 ] || fail "Run as root: sudo bash deploy/cloudflare-tunnel.sh ..."
+  command -v systemctl >/dev/null || fail "systemd is required."
+  [ -f "$DATA_DIR/aurora.db" ] || warn "$DATA_DIR/aurora.db was not found; is Aurora installed here? Continuing."
+fi
 command -v curl >/dev/null || fail "curl is required."
 command -v python3 >/dev/null || fail "python3 is required."
-[ -f "$DATA_DIR/aurora.db" ] || warn "$DATA_DIR/aurora.db was not found; is Aurora installed here? Continuing."
 
 if [ -z "$TUNNEL_TOKEN" ] && [ -z "$API_TOKEN" ]; then
   fail "Give either --tunnel-token <TOKEN> --url https://your-name (named tunnel) or --api-token <TOKEN> (Worker mode)."
@@ -81,7 +95,7 @@ case "$KEY" in
   *[!A-Za-z0-9_-]*) fail "The remote key may use only letters, digits, dash and underscore." ;;
 esac
 [ "${#KEY}" -ge 16 ] || fail "The remote key must be at least 16 characters."
-if ! id "$APP_USER" >/dev/null 2>&1; then
+if [ "$WORKER_ONLY" -eq 0 ] && ! id "$APP_USER" >/dev/null 2>&1; then
   fail "The Aurora service user '$APP_USER' does not exist. Install Aurora first."
 fi
 
@@ -294,8 +308,10 @@ PY
   ok "Worker deployed"
 
   PUBLIC_URL="https://${WORKER_NAME}.${subdomain}.workers.dev"
-  write_remote_state "$PUBLIC_URL" "cloudflare-worker"
-  write_quick_service "$PUBLIC_URL"
+  if [ "$WORKER_ONLY" -eq 0 ]; then
+    write_remote_state "$PUBLIC_URL" "cloudflare-worker"
+    write_quick_service "$PUBLIC_URL"
+  fi
 }
 
 if [ -n "$TUNNEL_TOKEN" ]; then
@@ -305,8 +321,19 @@ if [ -n "$TUNNEL_TOKEN" ]; then
   write_named_service
 else
   say "Worker mode (stable workers.dev address, no domain needed)"
-  install_cloudflared
+  if [ "$WORKER_ONLY" -eq 0 ]; then
+    install_cloudflared
+  fi
   deploy_worker
+fi
+
+if [ "$WORKER_ONLY" -eq 1 ]; then
+  say "Worker-only mode: Worker and KV store are ready"
+  printf 'Worker URL: %s\n' "$PUBLIC_URL"
+  printf 'Remote key: %s\n' "$KEY"
+  printf 'On the Pi open Remote Access, enter this URL and key, then press Save and turn on.\n'
+  printf 'No Cloudflare API token is needed on the Pi after this step.\n'
+  exit 0
 fi
 
 say "Starting services"
