@@ -21,6 +21,11 @@ SERVICE_GROUP=aurora
 # The path is the one docs/install.md documents, and both systemd units name
 # it, so the API and the helper agree on what a legal mount point is.
 MOUNT_ROOT=/mnt/aurora/drives
+DEPLOY_DIR="${AURORA_DEPLOY_DIR:-$APP_DIR/deploy}"
+LOCAL_BIN_DIR="${AURORA_LOCAL_BIN_DIR:-/usr/local/bin}"
+LOCAL_SBIN_DIR="${AURORA_LOCAL_SBIN_DIR:-/usr/local/sbin}"
+SUDOERS_FILE="${AURORA_SUDOERS_FILE:-/etc/sudoers.d/aurora-update}"
+ROLLBACK_BIN="$LOCAL_SBIN_DIR/aurora-privileged-rollback"
 
 say() { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
 fail() { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
@@ -43,7 +48,7 @@ if ! id "$SERVICE_USER" >/dev/null 2>&1; then
 fi
 
 say "Creating directories"
-install -d -m 0755 "$APP_DIR" "$APP_DIR/backend" "$APP_DIR/migrations" "$APP_DIR/frontend" "$APP_DIR/docs" "$HELPER_DIR"
+install -d -m 0755 "$APP_DIR" "$APP_DIR/backend" "$APP_DIR/migrations" "$APP_DIR/frontend" "$APP_DIR/docs" "$HELPER_DIR" "$DEPLOY_DIR" "$LOCAL_BIN_DIR" "$LOCAL_SBIN_DIR"
 install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_GROUP" "$DATA_DIR" "$DATA_DIR/backups" "$DATA_DIR/library" "$DATA_DIR/wallpapers" "$DATA_DIR/logs"
 # The API creates a mount point per drive as it mounts it, so the root has to
 # exist and be writable by the service user before anything is plugged in.
@@ -61,6 +66,15 @@ cp -a "$REPO_ROOT/frontend/dist" "$APP_DIR/frontend/dist"
 cp -a "$REPO_ROOT/docs/." "$APP_DIR/docs/"
 cp -a "$REPO_ROOT/privileged-helper/." "$HELPER_DIR/"
 chmod 0755 "$HELPER_DIR/aurora-helper"
+if [ "$(cd "$REPO_ROOT/deploy" && pwd -P)" != "$(cd "$DEPLOY_DIR" 2>/dev/null && pwd -P || true)" ]; then
+  find "$DEPLOY_DIR" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
+  cp -a "$REPO_ROOT/deploy/." "$DEPLOY_DIR/"
+fi
+find "$DEPLOY_DIR" -type f -name '*.sh' -exec chmod 0755 {} +
+chown -R root:root "$DEPLOY_DIR"
+chmod -R go-w "$DEPLOY_DIR"
+install -m 0755 "$REPO_ROOT/deploy/aurora-update.sh" "$LOCAL_BIN_DIR/aurora-update"
+install -m 0755 "$REPO_ROOT/deploy/aurora-privileged-rollback.sh" "$ROLLBACK_BIN"
 install -m 0644 "$REPO_ROOT/README.md" "$APP_DIR/README.md"
 install -m 0644 "$REPO_ROOT/backend/requirements.txt" "$APP_DIR/requirements.txt"
 install -m 0644 "$REPO_ROOT/VERSION" "$APP_DIR/VERSION"
@@ -117,13 +131,26 @@ if [ -d /etc/avahi/services ] && [ -f "$REPO_ROOT/deploy/avahi/aurora-chronicle.
   install -m 0644 "$REPO_ROOT/deploy/avahi/aurora-chronicle.service" /etc/avahi/services/aurora-chronicle.service
   systemctl reload-or-restart avahi-daemon >/dev/null 2>&1 || true
 fi
-# Wireless updates restart only aurora-api.service. This one narrow rule lets
-# the service ask systemd for that single restart; nothing else is allowed.
-SYSTEMCTL_BIN="$(command -v systemctl || true)"
-if [ -n "$SYSTEMCTL_BIN" ] && [ -d /etc/sudoers.d ]; then
-  printf '%s ALL=(root) NOPASSWD: %s --no-block restart aurora-api.service\n' "$SERVICE_USER" "$SYSTEMCTL_BIN" > /etc/sudoers.d/aurora-update
-  chmod 0440 /etc/sudoers.d/aurora-update
-  visudo -cf /etc/sudoers.d/aurora-update >/dev/null 2>&1 || rm -f /etc/sudoers.d/aurora-update
+# Update Centre needs to restart aurora-api and aurora-helper, and to restore a
+# root-owned backup when a new helper does not start. These narrow rules allow
+# exactly those commands; nothing else is allowed.
+SYSTEMCTL_BIN="$(readlink -f "$(command -v systemctl 2>/dev/null || true)" 2>/dev/null || command -v systemctl 2>/dev/null || true)"
+if [ -n "$SYSTEMCTL_BIN" ] && [ -d "$(dirname "$SUDOERS_FILE")" ]; then
+  TMP_RULE="$(mktemp)"
+  {
+    printf '# Aurora update rules. Written by deploy/install.sh; do not edit by hand.\n'
+    printf '%s ALL=(root) NOPASSWD: %s --no-block restart aurora-api.service\n' "$SERVICE_USER" "$SYSTEMCTL_BIN"
+    printf '%s ALL=(root) NOPASSWD: %s --no-block restart aurora-helper.service\n' "$SERVICE_USER" "$SYSTEMCTL_BIN"
+    printf '%s ALL=(root) NOPASSWD: %s\n' "$SERVICE_USER" "$ROLLBACK_BIN"
+    printf '%s ALL=(root) NOPASSWD: %s *\n' "$SERVICE_USER" "$ROLLBACK_BIN"
+  } > "$TMP_RULE"
+  if command -v visudo >/dev/null 2>&1 && ! visudo -cf "$TMP_RULE" >/dev/null 2>&1; then
+    rm -f "$TMP_RULE"
+    printf '\033[1;33mWARNING:\033[0m visudo rejected the update rules; Update Centre cannot restart Aurora.\n' >&2
+  else
+    install -o root -g root -m 0440 "$TMP_RULE" "$SUDOERS_FILE"
+    rm -f "$TMP_RULE"
+  fi
 fi
 systemctl daemon-reload
 
@@ -149,8 +176,8 @@ chown -R "$SERVICE_USER:$SERVICE_GROUP" "$DATA_DIR"
 chown -R "$SERVICE_USER:$SERVICE_GROUP" "$APP_DIR/backend" "$APP_DIR/migrations" "$APP_DIR/frontend"
 chown "$SERVICE_USER:$SERVICE_GROUP" "$APP_DIR/VERSION" 2>/dev/null || true
 chmod 0644 "$APP_DIR/VERSION" 2>/dev/null || true
-chown -R root:root "$HELPER_DIR"
-chmod -R go-w "$APP_DIR/backend" "$APP_DIR/migrations" "$APP_DIR/frontend" "$HELPER_DIR"
+chown -R root:root "$HELPER_DIR" "$DEPLOY_DIR"
+chmod -R go-w "$APP_DIR/backend" "$APP_DIR/migrations" "$APP_DIR/frontend" "$HELPER_DIR" "$DEPLOY_DIR"
 
 say "Enabling services"
 # Restart rather than only enable: an update replaces the helper code and the

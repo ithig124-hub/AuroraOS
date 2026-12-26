@@ -32,7 +32,11 @@ HTTPS_DROPIN="$UNIT_DIR/aurora-api.service.d/20-https.conf"
 PORT="${AURORA_PORT:-8788}"
 APP_USER="${AURORA_SERVICE_USER:-aurora}"
 APP_GROUP="${AURORA_SERVICE_GROUP:-$APP_USER}"
-SUDOERS_FILE=/etc/sudoers.d/aurora-update
+DEPLOY_DIR="${AURORA_DEPLOY_DIR:-$APP_DIR/deploy}"
+LOCAL_BIN_DIR="${AURORA_LOCAL_BIN_DIR:-/usr/local/bin}"
+LOCAL_SBIN_DIR="${AURORA_LOCAL_SBIN_DIR:-/usr/local/sbin}"
+SUDOERS_FILE="${AURORA_SUDOERS_FILE:-/etc/sudoers.d/aurora-update}"
+ROLLBACK_BIN="$LOCAL_SBIN_DIR/aurora-privileged-rollback"
 
 CHECK_ONLY=0
 ALLOW_DOWNGRADE=0
@@ -178,6 +182,7 @@ report_tree "backend" "$REPO_ROOT/backend" "$APP_DIR/backend"
 report_tree "migrations" "$REPO_ROOT/migrations" "$APP_DIR/migrations"
 report_tree "frontend" "$REPO_ROOT/frontend/dist" "$APP_DIR/frontend/dist"
 report_tree "helper" "$REPO_ROOT/privileged-helper" "$HELPER_DIR"
+report_tree "deploy scripts" "$REPO_ROOT/deploy" "$DEPLOY_DIR"
 report_tree "docs" "$REPO_ROOT/docs" "$APP_DIR/docs"
 
 # --- is the running process older than the code on disk? --------------------
@@ -255,7 +260,7 @@ else
 fi
 
 say "Step 6/10: Installing the new application files into $APP_DIR"
-install -d -m 0755 "$APP_DIR" "$APP_DIR/backend" "$APP_DIR/migrations" "$APP_DIR/frontend" "$APP_DIR/docs" "$HELPER_DIR"
+install -d -m 0755 "$APP_DIR" "$APP_DIR/backend" "$APP_DIR/migrations" "$APP_DIR/frontend" "$APP_DIR/docs" "$HELPER_DIR" "$DEPLOY_DIR" "$LOCAL_BIN_DIR" "$LOCAL_SBIN_DIR"
 # Copy the contents into the existing folders. The folders themselves stay in
 # place, which is also how the wireless updater works: /opt/aurora is root-owned
 # and the service user only needs write access inside the managed folders.
@@ -266,6 +271,20 @@ cp -a "$REPO_ROOT/frontend/dist" "$APP_DIR/frontend/dist"
 cp -a "$REPO_ROOT/docs/." "$APP_DIR/docs/"
 cp -a "$REPO_ROOT/privileged-helper/." "$HELPER_DIR/"
 chmod 0755 "$HELPER_DIR/aurora-helper"
+# Keep the deploy scripts root-owned: the updater only runs them as root, and
+# the aurora service user must never be able to change them. They still live
+# under $APP_DIR so a terminal update can be run without a copy of the repo.
+if [ "$(cd "$REPO_ROOT/deploy" && pwd -P)" != "$(cd "$DEPLOY_DIR" 2>/dev/null && pwd -P || true)" ]; then
+  find "$DEPLOY_DIR" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
+  cp -a "$REPO_ROOT/deploy/." "$DEPLOY_DIR/"
+fi
+find "$DEPLOY_DIR" -type f -name '*.sh' -exec chmod 0755 {} +
+chown -R root:root "$DEPLOY_DIR"
+chmod -R go-w "$DEPLOY_DIR"
+# The terminal one-shot updater and the root-only rollback command. The
+# rollback command only reads the root-owned backups made by aurora-helper.
+install -m 0755 "$REPO_ROOT/deploy/aurora-update.sh" "$LOCAL_BIN_DIR/aurora-update"
+install -m 0755 "$REPO_ROOT/deploy/aurora-privileged-rollback.sh" "$ROLLBACK_BIN"
 install -m 0644 "$REPO_ROOT/README.md" "$APP_DIR/README.md"
 install -m 0644 "$REPO_ROOT/backend/requirements.txt" "$APP_DIR/requirements.txt"
 install -m 0644 "$REPO_ROOT/VERSION" "$APP_DIR/VERSION"
@@ -282,32 +301,37 @@ if [ -d /etc/avahi/services ] && [ -f "$REPO_ROOT/deploy/avahi/aurora-chronicle.
   systemctl reload-or-restart avahi-daemon >/dev/null 2>&1 || true
 fi
 
-# Wireless updates restart only aurora-api.service. This narrow rule lets the
-# unprivileged service ask systemd for that one restart; nothing else is allowed.
-# The rule is checked with visudo and installed root-owned 0440, because sudo
-# silently ignores a file with any other owner or mode.
+# Update Centre needs to restart aurora-api and aurora-helper, and to restore a
+# root-owned backup if a new helper does not start. These narrow rules allow
+# exactly those commands; nothing else is allowed. The rule file is checked
+# with visudo and installed root-owned 0440, because sudo silently ignores a
+# file with any other owner or mode.
 SYSTEMCTL_BIN="$(readlink -f "$(command -v systemctl 2>/dev/null || true)" 2>/dev/null || command -v systemctl 2>/dev/null || true)"
-if [ -n "$SYSTEMCTL_BIN" ] && [ -d /etc/sudoers.d ]; then
+if [ -n "$SYSTEMCTL_BIN" ] && [ -d "$(dirname "$SUDOERS_FILE")" ]; then
   TMP_RULE="$(mktemp)"
-  printf '%s ALL=(root) NOPASSWD: %s --no-block restart aurora-api.service\n' "$APP_USER" "$SYSTEMCTL_BIN" > "$TMP_RULE"
+  {
+    printf '# Aurora update rules. Written by deploy/update.sh; do not edit by hand.\n'
+    printf '%s ALL=(root) NOPASSWD: %s --no-block restart aurora-api.service\n' "$APP_USER" "$SYSTEMCTL_BIN"
+    printf '%s ALL=(root) NOPASSWD: %s --no-block restart aurora-helper.service\n' "$APP_USER" "$SYSTEMCTL_BIN"
+    printf '%s ALL=(root) NOPASSWD: %s\n' "$APP_USER" "$ROLLBACK_BIN"
+    printf '%s ALL=(root) NOPASSWD: %s *\n' "$APP_USER" "$ROLLBACK_BIN"
+  } > "$TMP_RULE"
   if command -v visudo >/dev/null 2>&1 && ! visudo -cf "$TMP_RULE" >/dev/null 2>&1; then
     rm -f "$TMP_RULE"
-    warn "visudo rejected the restart rule. Wireless updates will not be able to restart Aurora."
-    warn "Fix manually as root:"
-    warn "  echo '$APP_USER ALL=(root) NOPASSWD: $SYSTEMCTL_BIN --no-block restart aurora-api.service' > $SUDOERS_FILE"
-    warn "  chmod 0440 $SUDOERS_FILE && visudo -cf $SUDOERS_FILE"
+    warn "visudo rejected the update rules. Update Centre will not be able to restart Aurora or the helper."
+    warn "Fix manually as root: edit $SUDOERS_FILE and add the restart rules for aurora-api.service and aurora-helper.service."
   else
     install -o root -g root -m 0440 "$TMP_RULE" "$SUDOERS_FILE"
     rm -f "$TMP_RULE"
     if grep -Eq '^[#@]includedir[[:space:]]+/etc/sudoers\.d' /etc/sudoers 2>/dev/null; then
-      ok "restart rule written to $SUDOERS_FILE"
+      ok "update rules written to $SUDOERS_FILE"
     else
-      warn "/etc/sudoers does not include /etc/sudoers.d, so the restart rule is ignored."
+      warn "/etc/sudoers does not include /etc/sudoers.d, so the update rules are ignored."
       warn "As root add this line with: visudo   ->   @includedir /etc/sudoers.d"
     fi
   fi
 else
-  warn "sudoers.d is missing, so wireless updates cannot restart Aurora. Manual updates still work."
+  warn "sudoers.d is missing, so Update Centre cannot restart Aurora. Terminal updates with sudo aurora-update still work."
 fi
 if ! command -v sudo >/dev/null 2>&1; then
   warn "sudo is not installed, so wireless updates cannot restart Aurora. As root run: apt-get install -y sudo"
@@ -348,9 +372,9 @@ fi
 chown -R "$APP_USER:$APP_GROUP" "$APP_DIR/backend" "$APP_DIR/migrations" "$APP_DIR/frontend"
 chown "$APP_USER:$APP_GROUP" "$APP_DIR/VERSION" 2>/dev/null || true
 chmod 0644 "$APP_DIR/VERSION" 2>/dev/null || true
-chown -R root:root "$HELPER_DIR"
-chmod -R go-w "$APP_DIR/backend" "$APP_DIR/migrations" "$APP_DIR/frontend" "$HELPER_DIR"
-ok "application files owned by $APP_USER"
+chown -R root:root "$HELPER_DIR" "$DEPLOY_DIR"
+chmod -R go-w "$APP_DIR/backend" "$APP_DIR/migrations" "$APP_DIR/frontend" "$HELPER_DIR" "$DEPLOY_DIR"
+ok "application files owned by $APP_USER; helper and deploy scripts owned by root"
 
 # The data folder holds Aurora's database, settings, uploaded files and update
 # state. If an earlier manual command ran as root, the service can no longer
@@ -427,6 +451,11 @@ if cmp -s "$REPO_ROOT/privileged-helper/aurora-helper" "$HELPER_DIR/aurora-helpe
   printf '  %-22s installed copy matches this folder\n' "helper launcher"
 else
   warn "The installed helper launcher does not match this folder."
+fi
+if [ -x "$LOCAL_BIN_DIR/aurora-update" ]; then
+  printf '  %-22s %s\n' "terminal update" "$LOCAL_BIN_DIR/aurora-update (sudo aurora-update)"
+else
+  warn "$LOCAL_BIN_DIR/aurora-update is missing. Run this updater again as root."
 fi
 if printf '%s\n' "$SELF_TEST" | grep -q 'mount namespace: host'; then
   printf '  %-22s host -- mounts will be visible to Aurora\n' "mount namespace"

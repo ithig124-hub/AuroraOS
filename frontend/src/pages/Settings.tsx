@@ -85,6 +85,15 @@ type UpdateDiagnostics = {
   text: string;
 };
 
+type PrivilegedReadiness = {
+  configured: boolean;
+  ready: boolean;
+  helper_version?: string;
+  reason?: string;
+  fix?: string;
+  detail?: string;
+};
+
 type UpdatesStatus = {
   current: string;
   disk_version?: string;
@@ -99,6 +108,8 @@ type UpdatesStatus = {
   restart_configured?: boolean;
   restart?: RestartReadiness;
   restart_ready?: boolean;
+  privileged?: PrivilegedReadiness;
+  privileged_ready?: boolean;
   last_error?: { ts?: string; action?: string; detail?: string; from?: string; to?: string } | null;
   token_configured?: boolean;
 };
@@ -1065,11 +1076,32 @@ export function Settings({
                   </div>
                 ) : null}
 
+                {updates.data?.privileged && updates.data.privileged.ready === false ? (
+                  <div style={{ marginTop: 12 }}>
+                    <Callout tone="warn" title="Update Centre cannot replace the helper and systemd units yet">
+                      <span>
+                        Update now is blocked because the app files would update while the old helper and units stayed behind. Cause:{" "}
+                        {updates.data.privileged.reason || "The installed helper is older than this Aurora version."}
+                      </span>
+                      <div className="stack" style={{ gap: 6, marginTop: 8 }}>
+                        <span className="tiny faint">Fix it once on the Pi with the terminal updater:</span>
+                        <div className="row wrap" style={{ gap: 8, alignItems: "center" }}>
+                          <code className="mono small">{updates.data.privileged.fix || "sudo aurora-update"}</code>
+                          <button className="btn btn-sm" onClick={() => void copyText(updates.data?.privileged?.fix || "sudo aurora-update", "Command")}>
+                            <Icon name="save" size={13} /> {diagCopied === "Command" ? "Copied" : "Copy command"}
+                          </button>
+                        </div>
+                        <span className="tiny faint">If aurora-update is not installed yet, run the new release ZIP once with: sudo bash deploy/update.sh</span>
+                      </div>
+                    </Callout>
+                  </div>
+                ) : null}
+
                 {updates.data?.pending ? (
                   <div style={{ marginTop: 12 }}>
                     <Callout tone="warn" title={`Update ${updates.data.pending.to} is waiting to start`}>
                       Installed {updates.data.pending.started_at} from {updates.data.pending.from}. A watchdog is watching for
-                      version {updates.data.pending.to} to answer; if it does not, the previous version returns by itself.
+                      version {updates.data.pending.to} to answer; if it does not, the previous app files, helper and systemd units return by themselves.
                       <div className="row wrap" style={{ gap: 8, marginTop: 8 }}>
                         <button className="btn btn-sm btn-primary" onClick={() => void restartNow()} disabled={restarting}>
                           <Icon name={restarting ? "refresh" : "restart"} size={14} className={restarting ? "spin" : undefined} />

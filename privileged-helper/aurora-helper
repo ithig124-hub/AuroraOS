@@ -34,7 +34,7 @@ def main(argv: list[str]) -> int:
             db_path=Path(os.environ.get("AURORA_DB", "/var/lib/aurora/aurora.db")),
             dry_run=True,
         )
-        for action in ("storage.mount", "rm -rf /", "service.action"):
+        for action in ("storage.mount", "rm -rf /", "service.action", "update.apply"):
             try:
                 policy.handle(ctx, {"protocol": 1, "action": action, "params": {}}, peer="self-test")
                 print(f"{action}: unexpectedly accepted")

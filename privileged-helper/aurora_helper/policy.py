@@ -891,12 +891,562 @@ def op_helper_info(ctx: Context, params: dict, peer: str = "") -> dict:
         "protocol": PROTOCOL,
         "mountNamespace": "private" if mount_namespace_private() else "host",
         "mountRoot": str(ctx.mount_root),
+        # Update Centre reads this before it offers an update. A helper from
+        # 1.0.13 and older cannot install helper/unit changes, so Update Centre
+        # must not pretend a full update happened.
+        "privilegedUpdate": True,
+        "capabilities": ["update.apply", "update.rollback", "update.confirm"],
     }
 
 
 def op_storage_mounts(ctx: Context, params: dict, peer: str = "") -> dict:
     """The helper's mount table, so the API can report a mount it cannot see."""
     return {"entries": _list_mount_entries()}
+
+
+# -- privileged update installation -----------------------------------------
+#
+# Update Centre runs as the unprivileged aurora user. The app files are owned
+# by that user, but the privileged helper, systemd units, deploy scripts,
+# update commands and sudo rules are owned by root. This operation installs
+# those root files from a release that the API downloaded, checked against the
+# GitHub SHA-256 digest and unpacked under its own update work folder.
+#
+# Safety rules, enforced here as well as in the API:
+#   * the staging folder must be inside <data_dir>/updates/work;
+#   * every file must be a regular file, never a symbolic link;
+#   * the release VERSION and the staged helper version must both match;
+#   * the staged helper must pass its self-test and the shell scripts their
+#     bash -n syntax check before anything is replaced;
+#   * the old files are copied to a root-only backup first;
+#   * any failure restores that backup before the error is returned.
+
+UPDATE_VERSION_RE = re.compile(r"^\d+(?:\.\d+){1,3}$")
+BACKUP_ID_RE = re.compile(r"^\d{8}-\d{6}-[0-9A-Za-z._-]{1,64}$")
+MAX_UPDATE_FILES = 600
+MAX_UPDATE_FILE_BYTES = 5 * 1024 * 1024
+UPDATE_DEPLOY_REQUIRED = (
+    "deploy/update.sh",
+    "deploy/aurora-update.sh",
+    "deploy/aurora-privileged-rollback.sh",
+    "deploy/aurora-api.service",
+    "deploy/aurora-helper.service",
+)
+UPDATE_HELPER_REQUIRED = (
+    "privileged-helper/aurora-helper",
+    "privileged-helper/aurora_helper/__init__.py",
+    "privileged-helper/aurora_helper/policy.py",
+    "privileged-helper/aurora_helper/server.py",
+)
+
+
+def _priv_root() -> Path:
+    return Path(os.environ.get("AURORA_PRIV_DIR", "/var/lib/aurora-privileged"))
+
+
+def _destinations() -> dict:
+    app_dir = Path(os.environ.get("AURORA_APP_DIR", "/opt/aurora"))
+    systemctl_bin = os.environ.get("AURORA_SYSTEMCTL_BIN")
+    if not systemctl_bin:
+        found = shutil.which("systemctl") or "/usr/bin/systemctl"
+        systemctl_bin = os.path.realpath(found) or found
+    return {
+        "app_dir": app_dir,
+        "helper_dir": Path(os.environ.get("AURORA_HELPER_INSTALL_DIR", "/usr/lib/aurora")),
+        "unit_dir": Path(os.environ.get("AURORA_UNIT_DIR", "/etc/systemd/system")),
+        "deploy_dir": Path(os.environ.get("AURORA_DEPLOY_DIR", str(app_dir / "deploy"))),
+        "local_bin_dir": Path(os.environ.get("AURORA_LOCAL_BIN_DIR", "/usr/local/bin")),
+        "local_sbin_dir": Path(os.environ.get("AURORA_LOCAL_SBIN_DIR", "/usr/local/sbin")),
+        "sudoers": Path(os.environ.get("AURORA_SUDOERS_FILE", "/etc/sudoers.d/aurora-update")),
+        "avahi_dir": Path(os.environ.get("AURORA_AVAHI_DIR", "/etc/avahi/services")),
+        "systemctl": os.environ.get("AURORA_HELPER_SYSTEMCTL", "systemctl"),
+        "systemctl_bin": systemctl_bin,
+        "service_user": os.environ.get("AURORA_SERVICE_USER", "aurora"),
+    }
+
+
+def _own_root(path: Path, mode: int | None = None) -> None:
+    if mode is not None:
+        os.chmod(path, mode)
+    if os.geteuid() == 0:
+        os.chown(path, 0, 0)
+
+
+def _staged_file(root: Path, relative: str) -> Path:
+    parts = Path(relative).parts
+    if not parts or Path(relative).is_absolute() or any(part in ("", "..") for part in parts):
+        raise HelperError("invalid_release", "The update contains an unsafe path.")
+    current = root
+    info: os.stat_result | None = None
+    for index, part in enumerate(parts):
+        current = current / part
+        try:
+            info = current.lstat()
+        except OSError:
+            raise HelperError("invalid_release", f"The update is missing {relative}.") from None
+        if stat.S_ISLNK(info.st_mode):
+            raise HelperError("invalid_release", f"The update contains a link where a file is expected: {relative}.")
+        if index < len(parts) - 1 and not stat.S_ISDIR(info.st_mode):
+            raise HelperError("invalid_release", f"The update path {relative} is not a normal file.")
+    if info is None or not stat.S_ISREG(info.st_mode):
+        raise HelperError("invalid_release", f"The update path {relative} is not a normal file.")
+    if info.st_size > MAX_UPDATE_FILE_BYTES:
+        raise HelperError("invalid_release", f"The update file {relative} is too large.")
+    return current
+
+
+def _staged_dir(root: Path, relative: str) -> Path:
+    parts = Path(relative).parts
+    if not parts or Path(relative).is_absolute() or any(part in ("", "..") for part in parts):
+        raise HelperError("invalid_release", "The update contains an unsafe path.")
+    current = root
+    for part in parts:
+        current = current / part
+        try:
+            info = current.lstat()
+        except OSError:
+            raise HelperError("invalid_release", f"The update is missing {relative}.") from None
+        if stat.S_ISLNK(info.st_mode):
+            raise HelperError("invalid_release", f"The update contains a link: {relative}.")
+        if not stat.S_ISDIR(info.st_mode):
+            raise HelperError("invalid_release", f"The update path {relative} is not a folder.")
+    return current
+
+
+def _staged_tree(root: Path, relative: str, allow) -> list[tuple[str, Path]]:
+    base = _staged_dir(root, relative)
+    items: list[tuple[str, Path]] = []
+
+    def walk(directory: Path, prefix: str) -> None:
+        try:
+            entries = sorted(os.scandir(directory), key=lambda entry: entry.name)
+        except OSError as exc:
+            raise HelperError("invalid_release", f"The update folder {relative} could not be read: {exc}") from None
+        for entry in entries:
+            relpath = prefix + entry.name
+            if entry.name == "__pycache__" or entry.name.endswith(".pyc"):
+                continue
+            if entry.is_symlink():
+                raise HelperError("invalid_release", f"The update contains a link: {relative}/{relpath}.")
+            if entry.is_dir(follow_symlinks=False):
+                walk(Path(entry.path), relpath + "/")
+            elif entry.is_file(follow_symlinks=False):
+                if not allow(relpath, entry.name):
+                    raise HelperError("invalid_release", f"The update contains an unexpected file: {relative}/{relpath}.")
+                if entry.stat(follow_symlinks=False).st_size > MAX_UPDATE_FILE_BYTES:
+                    raise HelperError("invalid_release", f"The update file {relative}/{relpath} is too large.")
+                items.append((relpath, Path(entry.path)))
+            else:
+                raise HelperError("invalid_release", f"The update contains an unsupported entry: {relative}/{relpath}.")
+            if len(items) > MAX_UPDATE_FILES:
+                raise HelperError("invalid_release", "The update contains too many files.")
+
+    walk(base, "")
+    return items
+
+
+def _selftest_staged_helper(ctx: Context, staging: Path) -> None:
+    launcher = _staged_file(staging, "privileged-helper/aurora-helper")
+    env = dict(os.environ)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["AURORA_DATA_DIR"] = str(ctx.data_dir)
+    env["AURORA_MOUNT_ROOT"] = str(ctx.mount_root)
+    try:
+        result = subprocess.run(
+            [sys.executable, str(launcher), "self-test"],
+            capture_output=True, text=True, timeout=30, env=env, shell=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise HelperError("helper_selftest_failed", f"The new helper could not be tested: {exc}. Nothing was changed.") from None
+    if result.returncode != 0 or "allowlist loaded:" not in (result.stdout or ""):
+        detail = ((result.stderr or result.stdout or "").strip())[-300:]
+        raise HelperError("helper_selftest_failed", f"The new helper failed its self-test, so it was not installed. {detail}")
+
+
+def _check_staged_scripts(staging: Path) -> None:
+    bash = shutil.which("bash")
+    if not bash:
+        return
+    for relative in (
+        "deploy/update.sh",
+        "deploy/aurora-update.sh",
+        "deploy/aurora-privileged-rollback.sh",
+    ):
+        script = _staged_file(staging, relative)
+        try:
+            result = subprocess.run([bash, "-n", str(script)], capture_output=True, text=True, timeout=15)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise HelperError("invalid_release", f"The new {relative} could not be checked: {exc}. Nothing was changed.") from None
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip()[:240]
+            raise HelperError("invalid_release", f"The new {relative} has a syntax error. Nothing was changed. {detail}")
+
+
+def _new_backup_id(backups: Path, version: str) -> str:
+    base = time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-" + re.sub(r"[^0-9A-Za-z._-]", "-", version)
+    candidate = base
+    number = 2
+    while (backups / candidate).exists():
+        candidate = f"{base}-{number}"
+        number += 1
+    return candidate
+
+
+def _backup_targets(backup: Path, targets: list[dict]) -> None:
+    files_dir = backup / "files"
+    files_dir.mkdir(parents=True, exist_ok=True)
+    manifest = {"created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "targets": {}}
+    for item in targets:
+        key = str(item["key"])
+        dest: Path = item["dest"]
+        kind = str(item["kind"])
+        existed = dest.exists() or dest.is_symlink()
+        manifest["targets"][key] = {"path": str(dest), "kind": kind, "existed": existed}
+        if not existed:
+            continue
+        saved = files_dir / key
+        if kind == "dir":
+            if dest.is_symlink() or not dest.is_dir():
+                raise HelperError("update_failed", f"The install path {dest} is not a normal folder.")
+            shutil.copytree(dest, saved, symlinks=True)
+        else:
+            if dest.is_symlink() or not dest.is_file():
+                raise HelperError("update_failed", f"The install path {dest} is not a normal file.")
+            saved.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(dest, saved, follow_symlinks=False)
+    (backup / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+
+def _pending_path() -> Path:
+    return _priv_root() / "pending"
+
+
+def _load_pending() -> dict | None:
+    path = _pending_path()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not BACKUP_ID_RE.match(str(data.get("id") or "")):
+        return None
+    return data
+
+
+def _clear_pending() -> None:
+    try:
+        _pending_path().unlink()
+    except FileNotFoundError:
+        pass
+
+
+def _write_pending(backup_id: str, version: str, from_version: str) -> None:
+    root = _priv_root()
+    root.mkdir(parents=True, exist_ok=True)
+    _own_root(root, 0o700)
+    path = root / "pending"
+    tmp = root / ".pending-new"
+    payload = {
+        "id": backup_id,
+        "version": version,
+        "from": from_version,
+        "backup": str(root / "backups" / backup_id),
+        "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    _own_root(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def _restore_backup(backup_id: str) -> dict:
+    if not isinstance(backup_id, str) or not BACKUP_ID_RE.match(backup_id):
+        raise HelperError("invalid_backup", "That backup name is not valid.")
+    backups = (_priv_root() / "backups").resolve()
+    backup = (backups / backup_id).resolve()
+    if backup.parent != backups or not backup.is_dir():
+        raise HelperError("backup_missing", f"Backup {backup_id} was not found.")
+    try:
+        manifest = json.loads((backup / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise HelperError("backup_incomplete", f"Backup {backup_id} has no readable manifest: {exc}") from None
+    targets = manifest.get("targets")
+    if not isinstance(targets, dict) or not targets:
+        raise HelperError("backup_incomplete", f"Backup {backup_id} does not list any files.")
+    restored: list[str] = []
+    for key, item in targets.items():
+        if not isinstance(item, dict):
+            raise HelperError("backup_incomplete", f"Backup entry {key} is not valid.")
+        dest = Path(str(item.get("path") or ""))
+        if not dest.is_absolute():
+            raise HelperError("backup_incomplete", f"Backup entry {key} has an unsafe path.")
+        saved = backup / "files" / str(key)
+        kind = item.get("kind")
+        existed = bool(item.get("existed"))
+        if existed:
+            if kind == "dir":
+                if not saved.is_dir() or saved.is_symlink():
+                    raise HelperError("backup_incomplete", f"Backup {backup_id} is missing the folder for {key}.")
+                if dest.exists() or dest.is_symlink():
+                    if dest.is_dir() and not dest.is_symlink():
+                        shutil.rmtree(dest)
+                    else:
+                        dest.unlink()
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(saved, dest, symlinks=True)
+            else:
+                if not saved.is_file() or saved.is_symlink():
+                    raise HelperError("backup_incomplete", f"Backup {backup_id} is missing the file for {key}.")
+                if dest.exists() or dest.is_symlink():
+                    if dest.is_dir() and not dest.is_symlink():
+                        shutil.rmtree(dest)
+                    else:
+                        dest.unlink()
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(saved, dest, follow_symlinks=False)
+        else:
+            if dest.is_dir() and not dest.is_symlink():
+                shutil.rmtree(dest)
+            elif dest.exists() or dest.is_symlink():
+                dest.unlink()
+        restored.append(str(dest))
+    pending = _load_pending()
+    if pending and str(pending.get("id") or "") == backup_id:
+        _clear_pending()
+    return {"restored": restored}
+
+
+def _install_tree(entries: list[tuple[str, Path]], dest: Path, mode_for) -> list[str]:
+    if dest.exists() and (dest.is_symlink() or not dest.is_dir()):
+        raise HelperError("update_failed", f"The install path {dest} is not a folder.")
+    dest.mkdir(parents=True, exist_ok=True)
+    for child in list(dest.iterdir()):
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
+    changed: list[str] = []
+    for relative, source in entries:
+        target = dest / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+        os.chmod(target, mode_for(relative))
+        if os.geteuid() == 0:
+            os.chown(target, 0, 0)
+        changed.append(str(target))
+    for current, _dirs, _files in os.walk(dest):
+        os.chmod(current, 0o755)
+        if os.geteuid() == 0:
+            os.chown(current, 0, 0)
+    return changed
+
+
+def _install_file(source: Path, dest: Path, mode: int) -> str:
+    if dest.exists() and dest.is_dir() and not dest.is_symlink():
+        raise HelperError("update_failed", f"The install path {dest} is a folder.")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.parent / f".{dest.name}.aurora-new-{os.getpid()}"
+    shutil.copyfile(source, tmp)
+    os.chmod(tmp, mode)
+    if os.geteuid() == 0:
+        os.chown(tmp, 0, 0)
+    os.replace(tmp, dest)
+    return str(dest)
+
+
+def _sudoers_text() -> str:
+    dest = _destinations()
+    user = str(dest["service_user"])
+    if not re.match(r"^[a-z_][a-z0-9_-]{0,31}$", user):
+        user = "aurora"
+    systemctl_bin = str(dest["systemctl_bin"])
+    rollback = str(dest["local_sbin_dir"] / "aurora-privileged-rollback")
+    for value in (systemctl_bin, rollback):
+        if not value.startswith("/") or re.search(r"\s", value):
+            raise HelperError("sudoers_invalid", f"An update command path is not safe for sudoers: {value}")
+    lines = [
+        "# Aurora update rules. Written by aurora-helper; do not edit by hand.",
+        f"{user} ALL=(root) NOPASSWD: {systemctl_bin} --no-block restart aurora-api.service",
+        f"{user} ALL=(root) NOPASSWD: {systemctl_bin} --no-block restart aurora-helper.service",
+        f"{user} ALL=(root) NOPASSWD: {rollback}",
+        f"{user} ALL=(root) NOPASSWD: {rollback} *",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def _install_sudoers(dest: Path) -> str:
+    content = _sudoers_text()
+    if dest.exists() and dest.is_dir() and not dest.is_symlink():
+        raise HelperError("update_failed", f"The sudoers path {dest} is a folder.")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.parent / f".{dest.name}.aurora-new-{os.getpid()}"
+    tmp.write_text(content, encoding="utf-8")
+    _own_root(tmp, 0o440)
+    visudo = os.environ.get("AURORA_HELPER_VISUDO")
+    if visudo is None:
+        visudo = shutil.which("visudo") or ""
+    if visudo and visudo.lower() not in ("off", "0", "no", "false"):
+        try:
+            result = subprocess.run([visudo, "-cf", str(tmp)], capture_output=True, text=True, timeout=15)
+        except (OSError, subprocess.SubprocessError) as exc:
+            tmp.unlink(missing_ok=True)
+            raise HelperError("sudoers_invalid", f"The new sudo rule could not be checked: {exc}") from None
+        if result.returncode != 0:
+            tmp.unlink(missing_ok=True)
+            detail = (result.stderr or result.stdout or "").strip()[:240]
+            raise HelperError("sudoers_invalid", f"visudo rejected the new restart rule: {detail}")
+    os.replace(tmp, dest)
+    return str(dest)
+
+
+def _reload_systemd() -> None:
+    tool = str(_destinations()["systemctl"])
+    try:
+        result = subprocess.run([tool, "daemon-reload"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise HelperError("systemd_reload_failed", f"systemd could not reload its units: {exc}") from None
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()[:240]
+        raise HelperError("systemd_reload_failed", f"systemd could not reload its units: {detail}")
+
+
+def op_update_apply(ctx: Context, params: dict, peer: str = "") -> dict:
+    raw_staging = str(params.get("staging") or "").strip()
+    version = str(params.get("version") or "").strip()
+    if not UPDATE_VERSION_RE.match(version):
+        raise HelperError("invalid_release", "The update version is not a valid version number.")
+    if not raw_staging or not Path(raw_staging).is_absolute():
+        raise HelperError("invalid_target", "The update staging folder must be an absolute path.")
+    work_root = (ctx.data_dir / "updates" / "work").resolve()
+    try:
+        staging = Path(raw_staging).resolve(strict=True)
+    except OSError:
+        raise HelperError("invalid_target", "The update staging folder does not exist.") from None
+    if staging != work_root and not staging.is_relative_to(work_root):
+        raise HelperError("invalid_target", "The update staging folder must be inside Aurora's own update work folder.")
+    if not staging.is_dir() or staging.is_symlink():
+        raise HelperError("invalid_target", "The update staging folder is not a normal folder.")
+
+    for relative in UPDATE_HELPER_REQUIRED + UPDATE_DEPLOY_REQUIRED:
+        _staged_file(staging, relative)
+    version_file = _staged_file(staging, "VERSION").read_text(encoding="utf-8", errors="replace").strip()
+    if version_file != version:
+        raise HelperError("version_mismatch", f"The staged release says version {version_file}, but the update asked for {version}. Nothing was changed.")
+    init_text = _staged_file(staging, "privileged-helper/aurora_helper/__init__.py").read_text(encoding="utf-8", errors="replace")
+    match = re.search(r'^__version__\s*=\s*["\']([^"\']+)["\']', init_text, re.M)
+    if not match or match.group(1).strip() != version:
+        raise HelperError("version_mismatch", f"The helper in this update is version {match.group(1) if match else 'unknown'}, but the release is {version}. Nothing was changed.")
+
+    helper_files = _staged_tree(staging, "privileged-helper", lambda _rel, name: name == "aurora-helper" or name.endswith(".py"))
+    deploy_files = _staged_tree(staging, "deploy", lambda _rel, _name: True)
+    _check_staged_scripts(staging)
+    if ctx.dry_run:
+        return {"dry_run": True, "version": version, "helper_files": len(helper_files), "deploy_files": len(deploy_files)}
+    _selftest_staged_helper(ctx, staging)
+
+    dest = _destinations()
+    target_list: list[dict] = [
+        {"key": "helper", "dest": dest["helper_dir"], "kind": "dir"},
+        {"key": "deploy", "dest": dest["deploy_dir"], "kind": "dir"},
+        {"key": "unit_api", "dest": dest["unit_dir"] / "aurora-api.service", "kind": "file"},
+        {"key": "unit_helper", "dest": dest["unit_dir"] / "aurora-helper.service", "kind": "file"},
+        {"key": "aurora_update", "dest": dest["local_bin_dir"] / "aurora-update", "kind": "file"},
+        {"key": "rollback_bin", "dest": dest["local_sbin_dir"] / "aurora-privileged-rollback", "kind": "file"},
+        {"key": "sudoers", "dest": dest["sudoers"], "kind": "file"},
+    ]
+    avahi_source: Path | None = None
+    avahi_target = dest["avahi_dir"] / "aurora-chronicle.service"
+    if dest["avahi_dir"].is_dir() and (staging / "deploy" / "avahi" / "aurora-chronicle.service").is_file():
+        avahi_source = _staged_file(staging, "deploy/avahi/aurora-chronicle.service")
+        target_list.append({"key": "avahi", "dest": avahi_target, "kind": "file"})
+
+    from_version = ""
+    try:
+        from_version = (dest["app_dir"] / "VERSION").read_text(encoding="utf-8").strip()
+    except OSError:
+        pass
+
+    priv = _priv_root()
+    backups = priv / "backups"
+    backups.mkdir(parents=True, exist_ok=True)
+    _own_root(priv, 0o700)
+    _own_root(backups, 0o700)
+    backup_id = _new_backup_id(backups, version)
+    backup = backups / backup_id
+    try:
+        backup.mkdir(parents=True, exist_ok=False)
+        _own_root(backup, 0o700)
+        _backup_targets(backup, target_list)
+    except Exception as exc:  # noqa: BLE001 - keep the old install untouched
+        shutil.rmtree(backup, ignore_errors=True)
+        raise HelperError("update_failed", f"Could not back up the current helper and unit files: {exc}. Nothing was changed.") from None
+
+    _write_pending(backup_id, version, from_version)
+    changed: list[str] = []
+    try:
+        changed.extend(_install_tree(helper_files, dest["helper_dir"], lambda rel: 0o755 if rel == "aurora-helper" else 0o644))
+        changed.extend(_install_tree(deploy_files, dest["deploy_dir"], lambda rel: 0o755 if rel.endswith(".sh") else 0o644))
+        changed.append(_install_file(_staged_file(staging, "deploy/aurora-api.service"), dest["unit_dir"] / "aurora-api.service", 0o644))
+        changed.append(_install_file(_staged_file(staging, "deploy/aurora-helper.service"), dest["unit_dir"] / "aurora-helper.service", 0o644))
+        changed.append(_install_file(_staged_file(staging, "deploy/aurora-update.sh"), dest["local_bin_dir"] / "aurora-update", 0o755))
+        changed.append(_install_file(_staged_file(staging, "deploy/aurora-privileged-rollback.sh"), dest["local_sbin_dir"] / "aurora-privileged-rollback", 0o755))
+        if avahi_source is not None:
+            changed.append(_install_file(avahi_source, avahi_target, 0o644))
+        changed.append(_install_sudoers(dest["sudoers"]))
+        _reload_systemd()
+    except Exception as exc:  # noqa: BLE001 - restore the previous helper and units
+        try:
+            _restore_backup(backup_id)
+        except Exception as restore_exc:  # noqa: BLE001
+            raise HelperError(
+                "update_failed",
+                f"Could not install the new helper and unit files: {exc}. "
+                f"The automatic restore also failed: {restore_exc}. "
+                f"Restore by hand: sudo /usr/local/sbin/aurora-privileged-rollback {backup_id}",
+            ) from None
+        raise HelperError(
+            "update_failed",
+            f"Could not install the new helper and unit files: {exc}. The previous files were restored.",
+        ) from None
+
+    audit(ctx, "update.apply", "ok", f"{from_version or '?'} -> {version}, backup {backup_id}", peer)
+    return {
+        "version": version,
+        "from": from_version,
+        "backup": backup_id,
+        "changed": changed,
+        "restart_required": True,
+    }
+
+
+def op_update_rollback(ctx: Context, params: dict, peer: str = "") -> dict:
+    backup_id = str(params.get("backup") or "").strip()
+    if not backup_id:
+        pending = _load_pending() or {}
+        backup_id = str(pending.get("id") or "")
+    if not backup_id:
+        return {"ok": True, "rolled_back": False, "detail": "There is no privileged update to roll back."}
+    if not BACKUP_ID_RE.match(backup_id):
+        raise HelperError("invalid_backup", "That backup name is not valid.")
+    if ctx.dry_run:
+        return {"dry_run": True, "rolled_back": True, "backup": backup_id}
+    result = _restore_backup(backup_id)
+    _reload_systemd()
+    audit(ctx, "update.rollback", "ok", backup_id, peer)
+    return {"ok": True, "rolled_back": True, "backup": backup_id, **result}
+
+
+def op_update_confirm(ctx: Context, params: dict, peer: str = "") -> dict:
+    backup_id = str(params.get("backup") or "").strip()
+    pending = _load_pending()
+    if not pending:
+        return {"ok": True, "cleared": False}
+    if backup_id and str(pending.get("id") or "") != backup_id:
+        return {"ok": True, "cleared": False}
+    if ctx.dry_run:
+        return {"dry_run": True, "cleared": False}
+    _clear_pending()
+    audit(ctx, "update.confirm", "ok", backup_id or str(pending.get("id") or ""), peer)
+    return {"ok": True, "cleared": True}
 
 
 OPERATIONS = {
@@ -910,6 +1460,9 @@ OPERATIONS = {
     "storage.kernel_logs": op_storage_kernel_logs,
     "service.action": op_service_action,
     "package.change": op_app_package,
+    "update.apply": op_update_apply,
+    "update.rollback": op_update_rollback,
+    "update.confirm": op_update_confirm,
 }
 
 

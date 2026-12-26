@@ -14,6 +14,7 @@ action is taken, and nothing is fetched until the owner asks for a check.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -35,6 +36,7 @@ except ImportError:  # Windows dev
 
 from aurora_api import db
 from aurora_api.config import APP_VERSION, AURORA_ROOT as APP_ROOT, Settings
+from aurora_services import helper_client
 
 log = logging.getLogger("aurora.updater")
 
@@ -66,6 +68,8 @@ class UpdateError(RuntimeError):
 GITHUB_CHECK_FIX = "curl -sI https://api.github.com/repos/ithig124-hub/AuroraOS/releases/latest"
 MANUAL_UPDATE_FIX = "sudo bash deploy/update.sh"
 RESTART_FIX = "sudo systemctl restart aurora-api.service"
+TERMINAL_UPDATE_FIX = "sudo aurora-update"
+PRIVILEGED_UPDATE_FIX = "sudo aurora-update  # or one-time: sudo bash deploy/update.sh (inside the unzipped release folder)"
 
 
 def _env(name: str, default: str) -> str:
@@ -380,9 +384,50 @@ def check_update(settings: Settings | None = None) -> dict:
         "html_url": str(payload.get("html_url") or f"https://github.com/{REPO}/releases"),
         "prerelease": bool(payload.get("prerelease")),
     }
-    public_asset = {key: asset.get(key) for key in ("name", "size", "browser_download_url", "url", "content_type")}
+    public_asset = {key: asset.get(key) for key in ("name", "size", "browser_download_url", "url", "content_type", "digest")}
     archive = str(asset["browser_download_url"])
     return _release_result(settings, current, latest_text, archive, public_asset, release, checked_at)
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_archive_digest(archive: Path, digest: str) -> None:
+    """Check a downloaded release against the SHA-256 digest GitHub publishes."""
+    value = (digest or "").strip().lower()
+    if not value:
+        return
+    if not value.startswith("sha256:"):
+        raise UpdateError(
+            "checksum_failed",
+            "GitHub gave an unsupported checksum for this release. Nothing was changed.",
+            502,
+            fix=GITHUB_CHECK_FIX,
+        )
+    expected = value.split(":", 1)[1].strip()
+    if len(expected) != 64:
+        raise UpdateError(
+            "checksum_failed",
+            "GitHub gave an incomplete SHA-256 checksum for this release. Nothing was changed.",
+            502,
+            fix=GITHUB_CHECK_FIX,
+        )
+    actual = file_sha256(archive)
+    if actual != expected:
+        raise UpdateError(
+            "checksum_failed",
+            "The update download did not match its GitHub SHA-256 checksum. Nothing was changed. Try the update again.",
+            502,
+            fix=GITHUB_CHECK_FIX,
+        )
 
 
 def should_fallback_feed(message: str) -> bool:
@@ -713,6 +758,184 @@ def install_writability(settings: Settings) -> list[dict]:
     return checks
 
 
+def _systemctl_bin() -> str:
+    override = (os.environ.get("AURORA_UPDATE_SYSTEMCTL_BIN") or "").strip()
+    if override:
+        return override
+    found = shutil.which("systemctl") or "/usr/bin/systemctl"
+    return os.path.realpath(found) or found
+
+
+def helper_restart_command() -> str:
+    override = (os.environ.get("AURORA_UPDATE_HELPER_RESTART_CMD") or "").strip()
+    if override:
+        return override
+    return f"sudo -n {_systemctl_bin()} --no-block restart aurora-helper.service"
+
+
+def privileged_readiness(settings: Settings | None = None) -> dict:
+    """Can Update Centre replace the helper, units and deploy scripts too?
+
+    The app files belong to the aurora user, but the helper and units belong to
+    root. The installed helper reports whether it knows the update.apply
+    operation. A helper from 1.0.13 and older does not, so Update Centre must
+    stop instead of silently leaving old helper files behind.
+    """
+    info: dict = {
+        "configured": False,
+        "ready": False,
+        "helper_version": "",
+        "reason": "",
+        "fix": PRIVILEGED_UPDATE_FIX,
+        "detail": "",
+    }
+    if settings is None:
+        info["reason"] = "Aurora has no settings for the privileged helper probe."
+        return info
+    if not helper_client.available():
+        info["reason"] = "The Aurora privileged helper is not running, so Update Centre cannot replace the helper and systemd units."
+        return info
+    info["configured"] = True
+    reply = helper_client.call(settings, {"action": "helper.info"}, timeout=3)
+    if not isinstance(reply, dict) or not reply.get("ok"):
+        error = reply.get("error") if isinstance(reply, dict) else None
+        message = str(error.get("message") if isinstance(error, dict) else "The helper did not answer.")
+        info["reason"] = f"The Aurora privileged helper could not be asked about updates: {message}"
+        return info
+    result = reply.get("result") or {}
+    if not isinstance(result, dict):
+        info["reason"] = "The Aurora privileged helper sent an unexpected reply."
+        return info
+    info["helper_version"] = str(result.get("version") or "")
+    capabilities = result.get("capabilities") or []
+    if result.get("privilegedUpdate") is True and "update.apply" in capabilities:
+        info["ready"] = True
+        info["detail"] = f"Helper {info['helper_version'] or 'unknown'} can install helper and systemd unit changes."
+        info["fix"] = ""
+        return info
+    info["reason"] = (
+        f"The installed helper (version {info['helper_version'] or 'older than 1.0.14'}) cannot install "
+        "helper and systemd unit changes, so Update Centre would leave the old helper behind."
+    )
+    return info
+
+
+def _request_helper_restart() -> dict:
+    command = helper_restart_command()
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return {"requested": False, "detail": "The helper restart command is malformed.", "fix": PRIVILEGED_UPDATE_FIX}
+    code, message = _run(tokens, timeout=15)
+    if code != 0:
+        plain = _plain_restart_error(message or f"exit code {code}")
+        return {"requested": False, "detail": plain, "raw": message[:300], "fix": PRIVILEGED_UPDATE_FIX}
+    return {"requested": True, "detail": command}
+
+
+def _helper_apply_privileged(settings: Settings, source: Path, version: str) -> dict:
+    reply = helper_client.call(
+        settings,
+        {"action": "update.apply", "params": {"staging": str(source), "version": version}},
+        timeout=120,
+    )
+    if not isinstance(reply, dict) or not reply.get("ok"):
+        error = reply.get("error") if isinstance(reply, dict) else None
+        if isinstance(error, dict):
+            message = str(error.get("message") or "The privileged helper refused the update.")
+        else:
+            message = str(error or "The privileged helper refused the update.")
+        raise UpdateError("privileged_update_failed", message, 500, fix=TERMINAL_UPDATE_FIX)
+    result = reply.get("result") or {}
+    if not isinstance(result, dict) or not result.get("backup"):
+        raise UpdateError(
+            "privileged_update_failed",
+            "The privileged helper returned an unexpected reply. Nothing else was changed.",
+            500,
+            fix=TERMINAL_UPDATE_FIX,
+        )
+    return result
+
+
+def _wait_for_helper_version(
+    settings: Settings,
+    expected: str,
+    *,
+    timeout: float = 20.0,
+    interval: float = 0.5,
+    info_fn=None,
+    sleep=time.sleep,
+) -> dict:
+    probe = info_fn or (lambda: helper_client.call(settings, {"action": "helper.info"}, timeout=2))
+    deadline = time.time() + max(0.0, timeout)
+    last = ""
+    reply: dict = {}
+    while True:
+        reply = probe()
+        if isinstance(reply, dict) and reply.get("ok"):
+            result = reply.get("result") or {}
+            last = str(result.get("version") or "") if isinstance(result, dict) else ""
+            if last == expected:
+                return {"ok": True, "version": last}
+        if time.time() >= deadline:
+            break
+        sleep(interval)
+    return {
+        "ok": False,
+        "version": last,
+        "detail": f"The helper answered version '{last or 'none'}' instead of {expected} after {int(timeout)} seconds.",
+    }
+
+
+def _rollback_privileged(settings: Settings, backup_id: str = "", *, reason: str = "") -> dict:
+    """Put the previous root-owned helper, units and deploy scripts back."""
+    override = (os.environ.get("AURORA_UPDATE_PRIV_ROLLBACK_CMD") or "").strip()
+    if override:
+        try:
+            tokens = shlex.split(override)
+        except ValueError:
+            tokens = []
+    else:
+        script = "/usr/local/sbin/aurora-privileged-rollback"
+        tokens = ["sudo", "-n", script]
+        if backup_id:
+            tokens.append(backup_id)
+    script_error = ""
+    if tokens:
+        code, message = _run(tokens, timeout=60)
+        if code == 0:
+            return {
+                "rolled_back": True,
+                "via": "rollback-script",
+                "detail": f"Restored the previous helper and systemd units from backup {backup_id or '(pending)'}.",
+            }
+        script_error = message or f"rollback command exited {code}"
+    reply = helper_client.call(
+        settings,
+        {"action": "update.rollback", "params": {"backup": backup_id} if backup_id else {}},
+        timeout=120,
+    )
+    if isinstance(reply, dict) and reply.get("ok"):
+        result = reply.get("result") or {}
+        if isinstance(result, dict) and result.get("rolled_back") is False and not backup_id:
+            return {"rolled_back": False, "detail": str(result.get("detail") or "There was no privileged backup to restore.")}
+        restart = _request_helper_restart()
+        detail = f"Restored the previous helper and systemd units from backup {backup_id or '(pending)'}."
+        if not restart.get("requested"):
+            detail += f" The helper restart also failed: {restart.get('detail')}"
+        return {"rolled_back": True, "via": "helper", "detail": detail}
+    error = reply.get("error") if isinstance(reply, dict) else None
+    helper_error = str(error.get("message") if isinstance(error, dict) else error or "The helper did not restore the backup.")
+    detail = helper_error
+    if script_error:
+        detail += f" (rollback command: {script_error})"
+    return {
+        "rolled_back": False,
+        "detail": detail,
+        "fix": f"sudo /usr/local/sbin/aurora-privileged-rollback {backup_id}".strip(),
+    }
+
+
 def _check_can_apply(settings: Settings) -> None:
     readiness = restart_readiness()
     if not readiness.get("ready"):
@@ -722,6 +945,15 @@ def _check_can_apply(settings: Settings) -> None:
             f"Cause: {readiness.get('reason')}",
             409,
             fix=readiness.get("fix") or MANUAL_UPDATE_FIX,
+        )
+    privileged = privileged_readiness(settings)
+    if not privileged.get("ready"):
+        raise UpdateError(
+            "privileged_update_unavailable",
+            "Update Centre cannot replace the privileged helper and systemd units on this Pi, so it stopped before changing anything. "
+            f"Cause: {privileged.get('reason')}",
+            409,
+            fix=privileged.get("fix") or PRIVILEGED_UPDATE_FIX,
         )
     blocked = [item["path"] for item in install_writability(settings) if item["exists"] and not item["writable"]]
     if blocked:
@@ -791,6 +1023,9 @@ def apply_update(
         download_file(asset_url or info["archive_url"], archive, headers=download_headers)
     else:
         download_file(info["archive_url"], archive, headers=download_headers)
+    asset = info.get("asset") or {}
+    if isinstance(asset, dict):
+        verify_archive_digest(archive, str(asset.get("digest") or ""))
     source = extract_archive(archive, work / "extracted")
 
     # Read the staged version before validation, since validate_source compares it.
@@ -843,8 +1078,76 @@ def apply_update(
         "backup": str(backup),
         "started_at": db.utcnow(),
         "actor": actor,
+        "privileged_backup": None,
     }
     _save_state(settings, state)
+
+    def fail_and_restore(code: str, message: str, fix: str, history_detail: str) -> UpdateError:
+        try:
+            restore_snapshot(install, backup)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("could not restore snapshot after %s: %s", code, exc)
+        current_state = _load_state(settings)
+        current_state["pending"] = None
+        _history(current_state, "update_failed", False, history_detail, info["current"], staged_version)
+        _save_state(settings, current_state)
+        with db.session(settings) as conn:
+            db.audit(conn, actor, "updates.apply", f"{info['current']}->{staged_version}", "error", history_detail[:300])
+        return UpdateError(code, message, 500, fix=fix)
+
+    # Replace the root-owned helper, systemd units, deploy scripts and update
+    # commands too. The staged release was checked against the GitHub digest.
+    try:
+        privileged = _helper_apply_privileged(settings, source, staged_version)
+    except Exception as exc:  # noqa: BLE001 - keep the old install untouched
+        detail = exc.message if isinstance(exc, UpdateError) else str(exc)
+        cleanup = _rollback_privileged(settings, "", reason="Privileged update failed")
+        extra = ""
+        if cleanup.get("rolled_back"):
+            extra = " A partly applied helper change was also rolled back."
+        raise fail_and_restore(
+            "privileged_update_failed",
+            f"Aurora could not apply the helper and systemd unit changes: {detail} The previous version is still in place.{extra}",
+            TERMINAL_UPDATE_FIX,
+            f"Privileged files failed: {detail} Previous app files restored.",
+        ) from None
+
+    priv_backup = str(privileged.get("backup") or "")
+    state = _load_state(settings)
+    if isinstance(state.get("pending"), dict):
+        state["pending"]["privileged_backup"] = priv_backup
+        _save_state(settings, state)
+
+    # Restart the helper so the new helper code answers, then prove its version.
+    helper_restart = _request_helper_restart()
+    if helper_restart.get("requested"):
+        helper_wait = _wait_for_helper_version(settings, staged_version)
+    else:
+        helper_wait = {
+            "ok": False,
+            "detail": helper_restart.get("detail") or "The helper restart command failed.",
+        }
+    if not helper_wait.get("ok"):
+        priv_rollback = _rollback_privileged(settings, priv_backup, reason="New helper did not start")
+        message = (
+            "Aurora installed the new files, but the new helper could not be started: "
+            f"{helper_wait.get('detail') or helper_restart.get('detail') or 'unknown error'}. "
+        )
+        fix = TERMINAL_UPDATE_FIX
+        if priv_rollback.get("rolled_back"):
+            message += "The previous helper, systemd units and app files were restored."
+        else:
+            message += (
+                "The helper files could not be restored automatically: "
+                f"{priv_rollback.get('detail')} Run: {priv_rollback.get('fix')}. The app files were restored."
+            )
+            fix = str(priv_rollback.get("fix") or fix)
+        raise fail_and_restore(
+            "helper_restart_failed",
+            message,
+            fix,
+            f"Helper restart failed: {helper_wait.get('detail') or helper_restart.get('detail')}; privileged restore: {priv_rollback.get('rolled_back')}; app files restored.",
+        )
 
     # The watchdog is started before the restart so a fast restart cannot stop
     # the old process before the watcher exists.
@@ -858,41 +1161,51 @@ def apply_update(
         # The restart command itself failed (usually a missing sudo rule). The
         # old process is still running the old version, so put the old files
         # back and clear the pending marker: nothing half-applied is left.
-        try:
-            restore_snapshot(install, backup)
-        except Exception as exc:  # noqa: BLE001
-            log.exception("could not restore snapshot after restart failure: %s", exc)
-        state = _load_state(settings)
-        state["pending"] = None
-        _history(
-            state,
-            "update_failed",
-            False,
-            f"Restart failed: {restart.get('detail')} Files restored; running version {info['current']}.",
-            info["current"],
-            staged_version,
-        )
-        _save_state(settings, state)
-        with db.session(settings) as conn:
-            db.audit(conn, actor, "updates.apply", f"{info['current']}->{staged_version}", "error", str(restart.get("detail"))[:300])
-        raise UpdateError(
-            "restart_failed",
+        priv_rollback = _rollback_privileged(settings, priv_backup, reason="API restart failed")
+        message = (
             "Aurora put the new files in place but could not restart itself: "
-            f"{restart.get('detail')} The previous version was restored and is still running.",
-            500,
-            fix=restart.get("fix") or RESTART_FIX,
+            f"{restart.get('detail')} The previous version was restored and is still running."
+        )
+        fix = str(restart.get("fix") or RESTART_FIX)
+        if priv_rollback.get("rolled_back"):
+            message += " The previous helper and systemd units were also restored."
+        else:
+            message += (
+                " The helper files could not be restored automatically: "
+                f"{priv_rollback.get('detail')} Run: {priv_rollback.get('fix')}."
+            )
+            fix = str(priv_rollback.get("fix") or fix)
+        raise fail_and_restore(
+            "restart_failed",
+            message,
+            fix,
+            f"Restart failed: {restart.get('detail')}; privileged restore: {priv_rollback.get('rolled_back')}; app files restored; running version {info['current']}.",
         )
 
     state = _load_state(settings)
-    _history(state, "update_applied", True, f"Files replaced: {', '.join(replaced)}", info["current"], staged_version)
+    _history(
+        state,
+        "update_applied",
+        True,
+        f"Files replaced: {', '.join(replaced)}; helper, units and scripts installed (backup {priv_backup})",
+        info["current"],
+        staged_version,
+    )
     _save_state(settings, state)
     with db.session(settings) as conn:
-        db.audit(conn, actor, "updates.apply", f"{info['current']}->{staged_version}", "ok", ", ".join(replaced))
+        db.audit(
+            conn,
+            actor,
+            "updates.apply",
+            f"{info['current']}->{staged_version}",
+            "ok",
+            f"{', '.join(replaced)}; privileged backup {priv_backup}",
+        )
         db.insert_notification(
             conn,
             "info",
             f"Update {staged_version} installed",
-            "Aurora swapped the files. The service is restarting and will roll back by itself if the new version does not start.",
+            "Aurora swapped the app files, helper, systemd units and update scripts. The service is restarting and will roll back by itself if the new version does not start.",
             source="updater",
         )
     return {
@@ -901,11 +1214,14 @@ def apply_update(
         "to": staged_version,
         "replaced": replaced,
         "backup": str(backup),
+        "privileged": privileged,
+        "helper_restart": helper_restart,
         "restart": restart,
         "watchdog": watchdog_spawned,
         "note": (
-            "The new version is installed and a watchdog is watching for it to answer. "
-            "If it does not start, the previous version is restored automatically."
+            "The new version, helper, systemd units and update scripts are installed. "
+            "A watchdog is watching for the new version to answer; if it does not start, "
+            "the previous app, helper and unit files are restored automatically."
         ),
     }
 
@@ -921,6 +1237,15 @@ def confirm_version(settings: Settings, version: str) -> dict:
         return {"confirmed": False, "pending": None}
     if version != pending.get("to"):
         return {"confirmed": False, "pending": pending}
+    if pending.get("privileged_backup"):
+        try:
+            helper_client.call(
+                settings,
+                {"action": "update.confirm", "params": {"backup": str(pending.get("privileged_backup"))}},
+                timeout=5,
+            )
+        except Exception as exc:  # noqa: BLE001 - confirmation must still succeed
+            log.warning("could not clear the privileged update marker: %s", exc)
     state["last_good"] = version
     state["pending"] = None
     _history(state, "update_confirmed", True, f"Version {version} started and answered.", pending.get("from", ""), version)
@@ -946,10 +1271,21 @@ def rollback(settings: Settings, reason: str, actor: str = "system") -> dict:
         raise UpdateError("backup_missing", "The previous version's backup folder is missing.", 500)
     install = install_root(settings)
     restored = restore_snapshot(install, backup)
+    privileged: dict | None = None
+    if pending.get("privileged_backup"):
+        privileged = _rollback_privileged(settings, str(pending.get("privileged_backup")), reason=reason)
     state["pending"] = None
     state["last_good"] = pending.get("from")
     restart = _request_restart()
     detail = f"{reason} Restored: {', '.join(restored)}"
+    if privileged is not None:
+        if privileged.get("rolled_back"):
+            detail += f" Helper files restored from backup {pending.get('privileged_backup')}."
+        else:
+            detail += (
+                f" Could not restore the helper files: {privileged.get('detail')} "
+                f"Run: {privileged.get('fix')}."
+            )
     if not restart.get("requested"):
         detail += f" Restart after rollback also failed: {restart.get('detail')} Run: {RESTART_FIX}"
     _history(state, "rollback", True, detail, pending.get("to", ""), pending.get("from", ""))
@@ -961,10 +1297,18 @@ def rollback(settings: Settings, reason: str, actor: str = "system") -> dict:
             conn,
             "warning",
             "Update rolled back",
-            f"{reason} Aurora is back on version {pending.get('from')}.",
+            f"{reason} Aurora is back on version {pending.get('from')}."
+            + (" The previous helper and units were restored too." if privileged and privileged.get("rolled_back") else ""),
             source="updater",
         )
-    return {"ok": True, "rolled_back": True, "from": pending.get("to"), "to": pending.get("from"), "reason": reason}
+    return {
+        "ok": True,
+        "rolled_back": True,
+        "from": pending.get("to"),
+        "to": pending.get("from"),
+        "reason": reason,
+        "privileged": privileged,
+    }
 
 
 # -- watchdog ----------------------------------------------------------------
@@ -1091,6 +1435,7 @@ def status(settings: Settings) -> dict:
     state = _load_state(settings)
     history = list(reversed(state.get("history") or []))
     readiness = restart_readiness()
+    privileged = privileged_readiness(settings)
     last_error = _last_error(history)
     return {
         "current": APP_VERSION,
@@ -1107,6 +1452,8 @@ def status(settings: Settings) -> dict:
         "restart_configured": readiness["configured"],
         "restart": readiness,
         "restart_ready": readiness["ready"],
+        "privileged": privileged,
+        "privileged_ready": privileged["ready"],
         "last_error": (
             {
                 "ts": last_error.get("ts"),
@@ -1139,6 +1486,7 @@ def diagnostics(settings: Settings) -> dict:
     history = list(reversed(state.get("history") or []))[:10]
     last_error_entry = _last_error(history)
     readiness = restart_readiness()
+    privileged = privileged_readiness(settings)
     disk = disk_version(settings)
     health_url = f"http://127.0.0.1:{settings.bind_port}/api/health"
     health = _health_payload(health_url)
@@ -1213,10 +1561,15 @@ def diagnostics(settings: Settings) -> dict:
         f"Restart configured: {'yes' if readiness.get('configured') else 'no'}",
         f"Restart command: {readiness.get('command') or '(none)'}",
         f"Restart ready: {'yes' if readiness.get('ready') else 'NO'}",
+        f"Privileged update ready: {'yes' if privileged.get('ready') else 'NO'}",
+        f"Helper version: {privileged.get('helper_version') or 'unknown'}",
     ]
     if not readiness.get("ready"):
         lines.append(f"Restart cause: {readiness.get('reason')}")
         lines.append(f"Fix command: {readiness.get('fix')}")
+    if not privileged.get("ready"):
+        lines.append(f"Privileged update cause: {privileged.get('reason')}")
+        lines.append(f"Privileged update fix: {privileged.get('fix')}")
     lines.append("Permissions (service user must be able to write these):")
     for item in permissions:
         lines.append(
@@ -1257,6 +1610,7 @@ def diagnostics(settings: Settings) -> dict:
         "health": health,
         "listeners": listeners,
         "restart": readiness,
+        "privileged": privileged,
         "last_error": (
             {
                 "ts": last_error_entry.get("ts"),
