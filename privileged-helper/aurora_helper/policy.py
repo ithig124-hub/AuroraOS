@@ -25,6 +25,9 @@ STABLE_ID_RE = re.compile(r"^(fs|part|disk):[A-Za-z0-9_.:+-]{1,180}$")
 UNIT_RE = re.compile(r"^[a-z0-9@:_.-]{1,80}\.service$")
 FSTYPES = {"ext2", "ext3", "ext4", "xfs", "btrfs", "vfat", "exfat", "ntfs", "ntfs3", "f2fs"}
 SYSTEM_TARGETS = {"/", "/boot", "/boot/efi", "/usr", "/var", "/home", "/root", "/etc", "/dev", "/proc", "/sys"}
+# Standard mount root from deploy/aurora-helper.service. A stale unit without
+# AURORA_MOUNT_ROOT must still recognise a drive already mounted there.
+STANDARD_MOUNT_ROOT = Path("/mnt/aurora/drives")
 
 # Mount points under these roots belong to the desktop (udisks and friends).
 # Aurora may release one so it can take the volume over, but it never mounts
@@ -447,7 +450,14 @@ def op_storage_mount(ctx: Context, params: dict, peer: str = "") -> dict:
     # than one place: that mount is the one this request wanted. A mount
     # anywhere else is refused straight away, before anything else is checked.
     mounted_at = _device_mountpoint(device, prefer_root=ctx.mount_root)
-    if mounted_at and not _is_under(mounted_at, ctx.mount_root):
+    managed_mount = bool(
+        mounted_at
+        and (
+            _is_under(mounted_at, ctx.mount_root)
+            or _is_under(mounted_at, STANDARD_MOUNT_ROOT)
+        )
+    )
+    if mounted_at and not managed_mount:
         raise HelperError("already_mounted", f"The device is already mounted at {mounted_at}.")
 
     # Re-read identity from the kernel; the caller's view may be stale.
@@ -466,11 +476,12 @@ def op_storage_mount(ctx: Context, params: dict, peer: str = "") -> dict:
         raise HelperError("device_missing", "The block device has disappeared.")
 
     if mounted_at:
-        # Already mounted under Aurora's own mount root: this is the mount the
-        # request wanted, so adopt it instead of refusing. Its identity and
-        # approval were just re-checked above, so the mount is really this
-        # approved device. Nothing is mounted again; the existing mount is
-        # checked for readability and reported as success.
+        # Already mounted under Aurora's own mount root (or the standard
+        # /mnt/aurora/drives path): this is the mount the request wanted, so
+        # adopt it instead of refusing. Its identity and approval were just
+        # re-checked above, so the mount is really this approved device.
+        # Nothing is mounted again; the existing mount is checked for
+        # readability and reported as success.
         existing = Path(mounted_at).resolve(strict=False)
         try:
             with os.scandir(existing) as entries:
@@ -486,6 +497,7 @@ def op_storage_mount(ctx: Context, params: dict, peer: str = "") -> dict:
         return {
             "mounted": True,
             "adopted": True,
+            "alreadyMounted": True,
             "target": str(existing),
             "read_only": bool(entry.get("read_only")) if entry else read_only,
             "dry_run": ctx.dry_run,

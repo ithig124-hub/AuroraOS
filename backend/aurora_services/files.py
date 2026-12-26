@@ -91,19 +91,17 @@ def refuse_write(settings: Settings, root: Root) -> None:
     if root.read_only:
         raise FileError("read_only", "This location is mounted read-only.", 403)
     if root.kind == "volume":
-        stable_id = root.id[4:] if root.id.startswith("vol:") else ""
-        mounted = False
-        try:
-            mounted = any(
-                volume.stable_id == stable_id
-                and volume.mountpoint
-                and Path(volume.mountpoint) == Path(root.path)
-                for volume in storage.discover(settings)
+        access = root.access or {}
+        if access.get("host_only"):
+            raise FileError(
+                "mount_hidden",
+                access.get("reason")
+                or "The drive is mounted, but Aurora's service cannot see the mount. "
+                "Run sudo bash deploy/update.sh on the Pi, then try again.",
+                409,
             )
-        except storage.StorageError:
-            mounted = False
         ok, _source = storage.verify_mounted(settings, str(root.path))
-        if not mounted or not ok:
+        if not ok:
             raise FileError(
                 "drive_not_mounted",
                 f"{root.name} is not mounted right now. Reconnect the drive and try again. "
@@ -228,6 +226,7 @@ taken over. The local library stays as a fallback when no drive is connected.
         capacity_note="Local folder managed by Aurora.",
     )
     drive_roots: list[Root] = []
+    seen_points: set[str] = set()
     try:
         volumes = storage.discover(settings)
     except storage.StorageError:
@@ -240,12 +239,64 @@ taken over. The local library stays as a fallback when no drive is connected.
         point = Path(volume.mountpoint)
         # The mount root and the desktop media roots are where drives live.
         # The data directory and other system paths still never become a root.
-        allowed = storage.mounted_outside(str(point)) or not paths._is_system_path(  # noqa: SLF001
-            point, exempt=settings.mount_root
+        allowed = (
+            storage.in_managed_root(point, settings)
+            or storage.mounted_outside(str(point))
+            or not paths._is_system_path(point, exempt=settings.mount_root)  # noqa: SLF001
         )
         if not allowed:
             continue
         drive_roots.append(_drive_root_from_volume(settings, volume))
+        try:
+            seen_points.add(str(point.resolve()))
+        except OSError:
+            seen_points.add(str(point))
+    # 1.0.13: a real mount under /mnt/aurora/drives is a connected drive even
+    # when discovery missed it (stale service unit, older helper, FUSE mount
+    # with no lsblk mountpoint). Backup must never say "no drive connected"
+    # while the kernel has the drive mounted.
+    try:
+        mounted = storage.managed_mounts(settings)
+    except Exception:  # noqa: BLE001 - keep the discovered drives on a mount-table problem
+        mounted = []
+    for item in mounted:
+        point = Path(item["mountpoint"])
+        try:
+            key = str(point.resolve())
+        except OSError:
+            key = str(point)
+        if key in seen_points:
+            continue
+        if item["host_only"]:
+            access = {
+                "checked": True,
+                "read": False,
+                "write": False,
+                "host_only": True,
+                "reason": (
+                    f"{item['name']} is mounted at {point}, but Aurora's service cannot see the mount. "
+                    "Run sudo bash deploy/update.sh on the Pi to install the current service unit, "
+                    "then try again."
+                ),
+            }
+        else:
+            probe = storage.Volume(
+                stable_id=item["stable_id"], name=item["name"], device=item["device"],
+                label=item["name"], fstype=item["fstype"], mountpoint=str(point),
+                read_only=item["read_only"],
+                state="read-only" if item["read_only"] else "mounted",
+            )
+            access = storage.probe_access(probe, cache=False)
+        drive_roots.append(Root(
+            id=item["id"],
+            name=item["name"],
+            path=point,
+            kind="volume",
+            read_only=item["read_only"],
+            capacity_note=f"{item['fstype']} · {item['device']}".strip(" ·"),
+            access=access,
+        ))
+        seen_points.add(key)
     drive_roots = [root for root in drive_roots if _drive_root_visible(root)]
     drive_roots = _order_preferred(
         drive_roots, preferred_drive_names(settings), storage.library_drive_id(settings)

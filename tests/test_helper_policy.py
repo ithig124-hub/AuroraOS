@@ -267,6 +267,32 @@ def test_mount_adopts_a_device_already_mounted_under_the_aurora_root(ctx, monkey
     assert calls == [], "the helper tried to mount an already-mounted device"
 
 
+def test_mount_adopts_a_device_already_mounted_under_the_standard_root(ctx, monkeypatch, tmp_path):
+    """A stale helper mount root must not turn a real Aurora mount into an error."""
+    ctx.data_dir.mkdir(parents=True, exist_ok=True)
+    _approve(ctx, "fs:TEST")
+    standard = tmp_path / "standard-drives" / "TEST"
+    standard.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(policy, "STANDARD_MOUNT_ROOT", standard.parent)
+    monkeypatch.setattr(policy, "mount_namespace_private", lambda: False)
+    monkeypatch.setattr(policy, "_list_mounts", lambda: [(str(standard), "/dev/sdz1")])
+    monkeypatch.setattr(
+        policy, "_mount_entry",
+        lambda target: {"mountpoint": str(standard), "read_only": False, "source": "/dev/sdz1", "fstype": "ext4", "devno": "8:17", "root": "/"},
+    )
+    monkeypatch.setattr(policy, "_device_present", lambda device: True)
+    monkeypatch.setattr(policy, "_blkid", lambda device: {"UUID": "TEST", "TYPE": "ext4"})
+    calls: list[list[str]] = []
+    monkeypatch.setattr(policy, "_run", lambda argv, timeout=60: calls.append(argv))
+
+    result = policy.handle(ctx, _mount_request(ctx), peer="test")
+    assert result["mounted"] is True
+    assert result["adopted"] is True
+    assert result["alreadyMounted"] is True
+    assert result["target"] == str(standard)
+    assert calls == [], "the helper tried to mount an already-mounted device"
+
+
 def test_adoption_still_rechecks_identity_and_approval(ctx, monkeypatch):
     ctx.data_dir.mkdir(parents=True, exist_ok=True)
     managed = ctx.mount_root / "TEST"

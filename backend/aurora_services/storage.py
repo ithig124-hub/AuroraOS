@@ -63,6 +63,11 @@ SCOPE_POLICY = (
 )
 DEVICE_RE = re.compile(r"^/dev/[A-Za-z0-9._/+:-]{1,120}$")
 STABLE_ID_RE = re.compile(r"^(fs|part|disk|win):[A-Za-z0-9_.:+-]{1,180}$")
+# The standard mount root on the Pi (deploy/aurora-*.service). A stale unit
+# or an older helper can report a different root; a real mount under this path
+# is still an Aurora-managed drive.
+DEFAULT_MOUNT_ROOT = Path("/mnt/aurora/drives")
+ALREADY_MOUNTED_RE = re.compile(r"already mounted at\s+(.+?)\.?$", re.IGNORECASE)
 
 # Discovery is deliberately narrow: Aurora manages storage a person can plug in
 # or install, and nothing else. The kernel exposes many block nodes that are not
@@ -267,6 +272,23 @@ def _kernel_mounts() -> list[dict]:
     return _parse_mountinfo(text)
 
 
+def _host_mountinfo() -> list[dict]:
+    """The host mount namespace's table (/proc/1/mountinfo).
+
+    A stale service unit can give the API its own mount namespace and hide a
+    drive the kernel and the helper really have mounted. PID 1 keeps the host
+    table and its mountinfo is world-readable, so discovery and the Chronicle
+    drive list still see the mount and can report the truth.
+    """
+    if not sys.platform.startswith("linux"):
+        return []
+    try:
+        text = Path("/proc/1/mountinfo").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    return _parse_mountinfo(text)
+
+
 def _device_devno(name: str) -> str:
     """``major:minor`` of a block device from sysfs, or '' when unavailable."""
     if not name or "/" in name:
@@ -343,18 +365,27 @@ def apply_kernel_mounts(settings: Settings, volumes: list[Volume]) -> list[Volum
     if not sys.platform.startswith("linux") or not volumes:
         return volumes
     mounts = [dict(entry, _host_only=False) for entry in _kernel_mounts()]
-    if not mounts and not platform_info.helper_available():
-        return volumes
     visible = {entry.get("mountpoint") for entry in mounts}
     hidden: list[dict] | None = None
 
     def hidden_mounts() -> list[dict]:
         nonlocal hidden
         if hidden is None:
-            hidden = [
-                entry for entry in _helper_mount_entries(settings)
-                if entry.get("mountpoint") not in visible
-            ]
+            hidden = []
+            seen = set(visible)
+            # The host's own mount table: a mount the API cannot see because
+            # its service unit is stale is still a real mount on this host.
+            for entry in _host_mountinfo():
+                point = entry.get("mountpoint") or ""
+                if point and point not in seen and (in_managed_root(point, settings) or mounted_outside(point)):
+                    hidden.append(dict(entry, _host_only=True))
+                    seen.add(point)
+            # The helper's table: the helper shares the host mount namespace.
+            for entry in _helper_mount_entries(settings):
+                point = entry.get("mountpoint") or ""
+                if point and point not in seen:
+                    hidden.append(entry)
+                    seen.add(point)
         return hidden
 
     root = settings.mount_root
@@ -378,8 +409,8 @@ def apply_kernel_mounts(settings: Settings, volumes: list[Volume]) -> list[Volum
             continue
         managed = [
             entry for entry in matches
-            if entry["mountpoint"] and entry["mountpoint"] != str(root)
-            and _inside(Path(entry["mountpoint"]), root)
+            if entry["mountpoint"] and Path(entry["mountpoint"]).resolve() != Path(root).resolve()
+            and in_managed_root(entry["mountpoint"], settings)
         ]
         # A visible mount wins over a helper-only one at the same place.
         managed.sort(key=lambda entry: bool(entry.get("_host_only")))
@@ -419,6 +450,84 @@ def apply_kernel_mounts(settings: Settings, volumes: list[Volume]) -> list[Volum
                 + " Run sudo bash deploy/update.sh on the Pi to install the current service unit, then reload this page."
             )
     return volumes
+
+
+def managed_roots(settings: Settings) -> tuple[Path, ...]:
+    """Mount roots Aurora manages: the configured one and the standard Pi path."""
+    roots = [Path(settings.mount_root)]
+    try:
+        standard = Path(DEFAULT_MOUNT_ROOT)
+        if standard.resolve() not in {root.resolve() for root in roots}:
+            roots.append(standard)
+    except OSError:
+        pass
+    return tuple(roots)
+
+
+def in_managed_root(path: str | Path | None, settings: Settings) -> bool:
+    """True when a mount point sits inside one of Aurora's mount roots."""
+    if not path:
+        return False
+    candidate = Path(path)
+    return any(_inside(candidate, root) for root in managed_roots(settings))
+
+
+def managed_mounts(settings: Settings, *, fresh: bool = False) -> list[dict]:
+    """Every real mount under Aurora's mount root(s), from kernel to helper.
+
+    1.0.13: the backup path and the Storage page must never disagree about a
+    drive that is really mounted at /mnt/aurora/drives/<name>. This reads the
+    process mount table, the host table (/proc/1/mountinfo) and the helper's
+    table, so a drive under Aurora's mount root is always reported as
+    connected, even when lsblk or the helper's reply is incomplete.
+    """
+    if not sys.platform.startswith("linux"):
+        return []
+    try:
+        raw_volumes = _raw_discover(settings.demo_mode, fresh=fresh)
+    except StorageError:
+        raw_volumes = []
+    entries: list[dict] = []
+    seen: set[str] = set()
+    for entry in _kernel_mounts():
+        point = entry.get("mountpoint") or ""
+        if point and point not in seen and in_managed_root(point, settings):
+            seen.add(point)
+            entries.append(dict(entry, _host_only=False))
+    for entry in _host_mountinfo():
+        point = entry.get("mountpoint") or ""
+        if point and point not in seen and in_managed_root(point, settings):
+            seen.add(point)
+            entries.append(dict(entry, _host_only=True))
+    for entry in _helper_mount_entries(settings):
+        point = entry.get("mountpoint") or ""
+        if point and point not in seen and in_managed_root(point, settings):
+            seen.add(point)
+            entries.append(dict(entry, _host_only=True))
+    results: list[dict] = []
+    for entry in entries:
+        point = entry["mountpoint"]
+        name = Path(point).name or point
+        match: Volume | None = None
+        for volume in raw_volumes:
+            if volume.demo or volume.system:
+                continue
+            devno = _device_devno(volume.name)
+            if _kernel_mount_matches(entry, volume, devno):
+                match = volume
+                break
+        stable = match.stable_id if match else ""
+        results.append({
+            "id": f"vol:{stable}" if stable else f"vol:mnt:{name}",
+            "name": match.display_name if match else name,
+            "mountpoint": point,
+            "read_only": bool(entry.get("read_only")),
+            "fstype": str(entry.get("fstype") or (match.fstype if match else "")),
+            "device": match.device if match else str(entry.get("source") or ""),
+            "stable_id": stable,
+            "host_only": bool(entry.get("_host_only")),
+        })
+    return results
 
 
 def _root_device_names() -> set[str]:
@@ -522,6 +631,21 @@ def probe_access(volume: Volume, *, cache: bool = True) -> dict:
         "owner": "", "mode": "", "service_user": service_account(), "path": volume.mountpoint or "",
     }
     if os.name != "posix" or not volume.mountpoint:
+        return result
+    if volume.host_only_mount:
+        # The service cannot see this mount. Never probe (or write to) the
+        # folder that merely sits under the mount point on the system disk.
+        result.update(
+            checked=True,
+            read=False,
+            write=False,
+            host_only=True,
+            reason=(
+                f"{volume.display_name} is mounted at {volume.mountpoint}, but Aurora's service "
+                "cannot see the mount. Run sudo bash deploy/update.sh on the Pi to install "
+                "the current service unit, then reload Storage."
+            ),
+        )
         return result
     point = Path(volume.mountpoint)
     key = f"{volume.stable_id}|{volume.mountpoint}|{int(bool(volume.read_only))}"
@@ -747,7 +871,7 @@ def _derive_linux_state(volume: Volume, settings: Settings) -> None:
         # here. Unmount and Eject are offered only for a mount under Aurora's
         # own root; the desktop mount is released only by the owner's tap on
         # “Use for Aurora Library”.
-        inside = _inside(Path(volume.mountpoint), settings.mount_root)
+        inside = in_managed_root(volume.mountpoint, settings)
         volume.state = "read-only" if volume.read_only else "mounted"
         volume.capabilities["unmount"] = helper and inside
         volume.capabilities["eject"] = volume.removable and helper and inside
@@ -1329,7 +1453,7 @@ def adopt(settings: Settings, stable_id: str, actor: str) -> dict:
     return mount(settings, stable_id, actor)
 
 
-def _adopt_managed_mount(settings: Settings, volume: Volume, actor: str) -> dict:
+def _adopt_managed_mount(settings: Settings, volume: Volume, actor: str, *, point: str = "") -> dict:
     """Accept a mount already under Aurora's own mount root as success.
 
     The kernel already has the drive mounted where Aurora mounts drives: it can
@@ -1337,35 +1461,60 @@ def _adopt_managed_mount(settings: Settings, volume: Volume, actor: str) -> dict
     a restart. Refusing it with "already mounted" left the page saying
     "unmounted" while the drive was mounted and unusable. Adopting it checks
     that the service user can really read and write it, records the mount and
-    reports it, exactly as a fresh mount would.
+    reports it, exactly as a fresh mount would. An explicit ``point`` is used
+    when the helper reports the existing mount and discovery has not caught up
+    yet.
     """
     fresh = find_volume(settings, volume.stable_id, fresh=True)
-    point = fresh.mountpoint or volume.mountpoint or ""
-    if not point or not _inside(Path(point), settings.mount_root):
+    point = point or fresh.mountpoint or volume.mountpoint or ""
+    if not point or not in_managed_root(point, settings):
         raise StorageError(
             "not_managed",
             "That drive is mounted outside Aurora's mount root, so Aurora will not take it over.",
             409,
         )
+    fresh.mountpoint = point
+    fresh.mount_path = fresh.mount_path or point
+    # A mount only the host sees is recorded honestly: the service cannot
+    # write to it until its systemd unit is updated.
+    visible = any(
+        entry.get("mountpoint")
+        and os.path.realpath(entry["mountpoint"]) == os.path.realpath(point)
+        for entry in _kernel_mounts()
+    )
+    fresh.host_only_mount = not visible
     fresh.access = probe_access(fresh, cache=False)
     now = db.utcnow()
+    if fresh.host_only_mount:
+        message = (
+            f"{fresh.display_name} is already mounted at {point}, but Aurora's service cannot see "
+            "the mount yet. Run sudo bash deploy/update.sh on the Pi, then reload Storage."
+        )
+    else:
+        message = f"{fresh.display_name} is already mounted and ready at {point}."
     with db.session(settings) as conn:
         conn.execute(
-            "UPDATE volumes SET last_mount = ?, last_seen = ?, mount_path = ? WHERE stable_id = ?",
+            "UPDATE volumes SET last_mount = ?, last_seen = ?, mount_path = ?, "
+            "approved = 1 WHERE stable_id = ?",
             (now, now, point, fresh.stable_id),
         )
         db.audit(conn, actor, "storage.mount", fresh.stable_id, "ok", f"adopted existing mount at {point}")
         db.insert_notification(
-            conn, "success", f"{fresh.display_name} mounted",
-            f"Available at {point}", source="storage",
+            conn,
+            "warning" if fresh.host_only_mount else "success",
+            f"{fresh.display_name} is already mounted" if fresh.host_only_mount else f"{fresh.display_name} mounted",
+            message, source="storage",
         )
-        if fresh.access.get("write") is False and not fresh.read_only:
+        if fresh.access.get("write") is False and not fresh.read_only and not fresh.host_only_mount:
             db.insert_notification(
                 conn, "warning",
                 f"{fresh.display_name} is mounted but Aurora cannot write to it",
                 fresh.access.get("reason") or "", source="storage",
             )
-    return fresh.to_dict()
+    result = fresh.to_dict()
+    result["already_mounted"] = True
+    result["message"] = message
+    return result
 
 
 def _ensure_policy(settings: Settings, volume: Volume) -> None:
@@ -1442,7 +1591,7 @@ def use_for_library(settings: Settings, stable_id: str, actor: str) -> dict:
     if not volume.mountpoint:
         mount(settings, volume.stable_id, actor)
         volume = find_volume(settings, volume.stable_id, fresh=True)
-    elif not _inside(Path(volume.mountpoint), settings.mount_root):
+    elif not in_managed_root(volume.mountpoint, settings):
         access = probe_access(volume, cache=False)
         usable = access.get("read") is True and access.get("write") is True
         if not usable:
@@ -1513,19 +1662,14 @@ def mount(settings: Settings, stable_id: str, actor: str) -> dict:
     # Identity is re-read from the kernel immediately before acting.
     volume = find_volume(settings, stable_id, fresh=True)
     if volume.mountpoint:
-        if volume.host_only_mount:
-            raise StorageError(
-                "mount_not_visible",
-                f"{volume.display_name} is already mounted at {volume.mountpoint}, but Aurora's "
-                "service cannot see the mount because its systemd unit is out of date. Run "
-                "`sudo bash deploy/update.sh` on the Pi to install the current service unit, then reload Storage.",
-                409,
-            )
-        if _inside(Path(volume.mountpoint), settings.mount_root):
+        if in_managed_root(volume.mountpoint, settings):
             return _adopt_managed_mount(settings, volume, actor)
         # The system already mounted it: Aurora uses it where it is.
         volume.access = probe_access(volume, cache=False)
-        return volume.to_dict()
+        result = volume.to_dict()
+        result["already_mounted"] = True
+        result["message"] = f"{volume.display_name} is already mounted and ready at {volume.mountpoint}."
+        return result
     # No approval click: record the drive now with the safe defaults (read/write
     # unless the drive or the Storage switch says read-only).
     _ensure_policy(settings, volume)
@@ -1562,24 +1706,32 @@ def mount(settings: Settings, stable_id: str, actor: str) -> dict:
         },
     }
     reply = _helper_call(settings, request)
+    adopted_point = _already_mounted_point(reply)
     if not reply.get("ok"):
         error = reply.get("error") or {}
-        if error.get("code") == "already_mounted":
-            # The kernel already has it mounted: if it is under Aurora's own
-            # mount root, adopt it instead of failing on a mount that is
-            # already the one Aurora wanted.
-            fresh = find_volume(settings, stable_id, fresh=True)
-            if fresh.mountpoint and _inside(Path(fresh.mountpoint), settings.mount_root):
-                return _adopt_managed_mount(settings, fresh, actor)
+        if adopted_point and in_managed_root(adopted_point, settings):
+            # The kernel already has it mounted under Aurora's mount root:
+            # adopt it instead of failing on a mount that is already the one
+            # Aurora wanted. The mount point comes from the helper's reply
+            # because discovery may not see the mount yet.
+            return _adopt_managed_mount(settings, volume, actor, point=adopted_point)
         with db.session(settings) as conn:
             db.audit(conn, actor, "storage.mount", stable_id, "error", str(error.get("message", ""))[:300])
         raise StorageError(error.get("code", "mount_failed"), error.get("message", "Mount failed."), 409)
+    if adopted_point and in_managed_root(adopted_point, settings):
+        return _adopt_managed_mount(settings, volume, actor, point=adopted_point)
 
     _save_mount_path(settings, stable_id, target)
     # Verify the resulting state instead of trusting the exit code.
     time.sleep(0.4)
     fresh = find_volume(settings, stable_id, fresh=True)
-    mounted = fresh.mountpoint and _inside(Path(fresh.mountpoint), settings.mount_root)
+    mounted = bool(fresh.mountpoint) and in_managed_root(fresh.mountpoint, settings)
+    if not mounted:
+        # The helper mounted it but this process cannot see the mount (a stale
+        # service unit). Adopt the target honestly instead of failing.
+        result_target = str((reply.get("result") or {}).get("target") or target)
+        if result_target and in_managed_root(result_target, settings):
+            return _adopt_managed_mount(settings, volume, actor, point=result_target)
     with db.session(settings) as conn:
         if mounted:
             conn.execute("UPDATE volumes SET last_mount = ? WHERE stable_id = ?",
@@ -1618,6 +1770,25 @@ def mount(settings: Settings, stable_id: str, actor: str) -> dict:
     return fresh.to_dict()
 
 
+def _already_mounted_point(reply: dict) -> str:
+    """The existing mount point an already_mounted reply or adoption names."""
+    if not isinstance(reply, dict):
+        return ""
+    if reply.get("ok"):
+        result = reply.get("result") or {}
+        if isinstance(result, dict) and result.get("adopted") and result.get("target"):
+            return str(result["target"])
+        return ""
+    error = reply.get("error") or {}
+    if error.get("code") != "already_mounted":
+        return ""
+    match = ALREADY_MOUNTED_RE.search(str(error.get("message") or "").strip())
+    if not match:
+        return ""
+    candidate = match.group(1).strip().rstrip(".")
+    return candidate if candidate.startswith("/") else ""
+
+
 def _forget_access(stable_id: str) -> None:
     for key in [key for key in _access_cache if key.startswith(f"{stable_id}|")]:
         _access_cache.pop(key, None)
@@ -1647,7 +1818,7 @@ def set_access(settings: Settings, stable_id: str, *, read_only: bool, actor: st
     if not fresh.mountpoint:
         _forget_access(stable_id)
         return annotate_access([fresh])[0].to_dict()
-    if not _inside(Path(fresh.mountpoint), settings.mount_root):
+    if not in_managed_root(fresh.mountpoint, settings):
         raise StorageError(
             "not_managed",
             "That drive is mounted by the system outside Aurora's mount root, so Aurora cannot change its access here.",
@@ -1698,7 +1869,7 @@ def grant_access(settings: Settings, stable_id: str, *, recursive: bool, actor: 
         raise StorageError("protected_device", "The system device is not Aurora's to change.", 400)
     if not volume.mountpoint:
         raise StorageError("not_mounted", "Mount the drive first; Aurora repairs the access of a mounted drive.", 409)
-    if not _inside(Path(volume.mountpoint), settings.mount_root):
+    if not in_managed_root(volume.mountpoint, settings):
         raise StorageError("not_managed", "That drive is mounted outside Aurora's mount root.", 409)
 
     reply = _helper_call(
@@ -1745,7 +1916,7 @@ def unmount(settings: Settings, stable_id: str, actor: str) -> dict:
     volume = find_volume(settings, stable_id, fresh=True)
     if not volume.mountpoint:
         raise StorageError("not_mounted", "That volume is not mounted.", 409)
-    if not _inside(Path(volume.mountpoint), settings.mount_root):
+    if not in_managed_root(volume.mountpoint, settings):
         raise StorageError(
             "not_managed",
             "Aurora only unmounts volumes it mounted under its own mount root.",
@@ -1799,7 +1970,7 @@ def eject(settings: Settings, stable_id: str, actor: str) -> dict:
 def summary(settings: Settings, *, fresh: bool = False) -> dict:
     volumes = discover_with_access(settings, fresh=fresh)
     mounted = [v for v in volumes if v.mountpoint and not v.system]
-    managed = [v for v in mounted if _inside(Path(v.mountpoint or ""), settings.mount_root)]
+    managed = [v for v in mounted if in_managed_root(v.mountpoint or "", settings)]
     total = sum(v.size for v in volumes if not v.system and v.size)
     used = sum(v.used or 0 for v in volumes if not v.system)
     chosen = library_drive_id(settings)

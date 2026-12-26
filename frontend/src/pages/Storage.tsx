@@ -79,8 +79,8 @@ export function Storage() {
   async function run(key: string, path: string, body: unknown | undefined, success: string) {
     setBusy(key);
     try {
-      await api(path, { method: "POST", body });
-      toast("success", success);
+      const result = await api<{ message?: string } | null>(path, { method: "POST", body });
+      toast("success", result && typeof result === "object" && result.message ? result.message : success);
       void reload(true);
       void roots.reload(true);
     } catch (err) {
