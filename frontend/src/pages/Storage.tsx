@@ -325,6 +325,7 @@ export function Storage() {
                             {mounted ? (volume.read_only ? "mounted · read-only" : "mounted") : volume.state}
                           </Badge>
                           {isLibrary && mounted ? <Badge tone="accent">Aurora Library</Badge> : null}
+                          {volume.host_only_mount ? <Badge tone="warn">mount hidden from service</Badge> : null}
                           {volume.system ? <Badge tone="info">system</Badge> : null}
                           {volume.demo ? <Badge tone="warn">demo</Badge> : null}
                         </div>
@@ -343,7 +344,7 @@ export function Storage() {
                       <div><span>Filesystem</span><b>{volume.fstype || "unknown"}{volume.fsver ? ` ${volume.fsver}` : ""}</b></div>
                       <div><span>Transport</span><b>{volume.transport || "unknown"}</b></div>
                       <div><span>Model</span><b title={volume.model}>{volume.model || "unavailable"}</b></div>
-                      <div><span>Free space</span><b>{volume.free === null ? (mounted && !managed ? "after you connect" : "—") : bytes(volume.free)}</b></div>
+                      <div><span>Free space</span><b>{volume.free === null ? (volume.host_only_mount ? "unavailable until services are updated" : mounted && !managed ? "after you connect" : "—") : bytes(volume.free)}</b></div>
                       <div><span>Mounted at</span><b title={volume.mountpoint ?? ""}>{volume.mountpoint ?? "not mounted"}</b></div>
                     </div>
 
@@ -373,6 +374,13 @@ export function Storage() {
                           </span>
                         ))}
                       </div>
+                    ) : null}
+
+                    {volume.host_only_mount ? (
+                      <Callout tone="warn" title="The drive is mounted, but Aurora's service cannot see the mount">
+                        Run <span className="mono">sudo bash deploy/update.sh</span> on the Pi to install the current
+                        service unit, then reload this page. {volume.mountpoint}
+                      </Callout>
                     ) : null}
 
                     {mounted && !managed ? (

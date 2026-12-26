@@ -149,30 +149,9 @@ def _read_txt(rdata: bytes) -> list[str]:
 
 def local_ipv4() -> list[str]:
     """IPv4 addresses on up LAN interfaces (no loopback, no link-local)."""
-    found: list[str] = []
-    try:
-        import psutil
+    from aurora_services import netinfo
 
-        for entries in psutil.net_if_addrs().values():
-            for entry in entries:
-                if entry.family != socket.AF_INET:
-                    continue
-                address = str(entry.address)
-                if address.startswith(("127.", "169.254.")):
-                    continue
-                if address not in found:
-                    found.append(address)
-    except Exception:  # noqa: BLE001 - discovery must not fail on a missing reading
-        pass
-    if not found:
-        try:
-            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-                address = str(info[4][0])
-                if not address.startswith(("127.", "169.254.")) and address not in found:
-                    found.append(address)
-        except OSError:
-            pass
-    return found
+    return netinfo.own_ipv4()
 
 
 def _default_hostnames() -> list[str]:

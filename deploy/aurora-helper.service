@@ -42,7 +42,7 @@ CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_CHO
 # Module loading is still blocked: CAP_SYS_MODULE is not in the bounding set.
 # The boundary here is the operation allowlist in policy.py: no shell, no
 # caller-supplied paths or options, and the restrictions below.
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 RestrictNamespaces=yes
 LockPersonality=yes
 SystemCallArchitectures=native

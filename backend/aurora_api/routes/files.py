@@ -288,6 +288,12 @@ def upload(
         _translate(exc)
     finally:
         file.file.close()
+    try:
+        from aurora_services import chronicle as chronicle_service
+
+        chronicle_service.invalidate_drive_cache()
+    except Exception:  # noqa: BLE001 - indexing refresh is best effort
+        pass
     return {"ok": True, **result}
 
 

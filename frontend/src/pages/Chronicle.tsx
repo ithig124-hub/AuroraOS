@@ -10,6 +10,7 @@ import {
   type ChronicleStatus,
 } from "../lib/chronicle";
 import { bytes, relative } from "../lib/format";
+import { api } from "../lib/api";
 
 type ChronicleDrive = {
   id: string;
@@ -35,6 +36,19 @@ export function Chronicle() {
   const [busy, setBusy] = useState("");
   const [actionError, setActionError] = useState("");
   const [copied, setCopied] = useState("");
+  const [remote, setRemote] = useState<{ enabled: boolean; configured: boolean; url: string; key: string } | null>(null);
+
+  const loadRemote = useCallback(async () => {
+    try {
+      setRemote(await api<{ enabled: boolean; configured: boolean; url: string; key: string }>("/status/remote"));
+    } catch {
+      // Remote access card stays hidden if the status endpoint is unavailable.
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadRemote();
+  }, [loadRemote]);
 
   // The phone asks Aurora to pair (GET /pair-request). This page only reads
   // the open request; it never creates one, so a request is shown only when a
@@ -431,6 +445,38 @@ export function Chronicle() {
         <p className="tiny faint chron-foot">
           Preferred drive names from Settings: {drives?.configuredNames?.length ? drives.configuredNames.join(", ") : "none — first connected drive"}. In Chronicle on the phone, Settings → Upload drive lets you pick another connected drive. Aurora saves each upload in a Chronicle folder on the chosen drive and never writes it to another path.
         </p>
+      </section>
+
+      <section className="glass panel chron-card">
+        <div className="card-head">
+          <div>
+            <span className="label">Remote access</span>
+            <h2>Aurora away from home</h2>
+          </div>
+          <Badge tone={remote?.configured ? "ok" : "neutral"}>{remote?.configured ? "ready" : "not set up"}</Badge>
+        </div>
+        {remote?.configured ? (
+          <>
+            <div className="chron-endpoint">
+              <Icon name="link" size={14} />
+              <span>Remote address <code className="mono">{remote.url}</code></span>
+            </div>
+            <div className="chron-endpoint">
+              <Icon name="shield" size={14} />
+              <span>Remote key <code className="mono">{remote.key}</code></span>
+            </div>
+            <p className="tiny faint chron-foot">
+              Type this address and key once in Chronicle: Settings → Remote access. Pairing on the home Wi-Fi
+              saves them on the phone automatically. At home Chronicle uses the local address; away it uses this
+              https address. Keep the key private.
+            </p>
+          </>
+        ) : (
+          <p className="tiny faint chron-foot">
+            Run <code className="mono">sudo bash deploy/cloudflare-tunnel.sh --api-token &lt;TOKEN&gt;</code> on the Pi to
+            create a stable https address protected by a remote key. See docs/remote-access.md.
+          </p>
+        )}
       </section>
 
       <Callout title="How auto-connect works">

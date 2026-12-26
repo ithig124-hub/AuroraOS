@@ -21,6 +21,7 @@ import re
 import secrets
 import shutil
 import socket
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -29,6 +30,7 @@ from aurora_api import db
 from aurora_api.config import Settings
 
 from . import files as vault_files
+from . import remote_access
 
 API_VERSION = "v1"
 SERVICE_NAME = "chronicle"
@@ -61,30 +63,9 @@ def pair_code_required() -> bool:
 
 def _lan_ipv4() -> list[str]:
     """IPv4 addresses on the home LAN (no loopback, no link-local)."""
-    found: list[str] = []
-    try:
-        import psutil
+    from aurora_services import netinfo
 
-        for entries in psutil.net_if_addrs().values():
-            for entry in entries:
-                if entry.family != socket.AF_INET:
-                    continue
-                address = str(entry.address)
-                if address.startswith(("127.", "169.254.")):
-                    continue
-                if address not in found:
-                    found.append(address)
-    except Exception:  # noqa: BLE001 - discovery must not fail on a missing reading
-        pass
-    if not found:
-        try:
-            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-                address = str(info[4][0])
-                if not address.startswith(("127.", "169.254.")) and address not in found:
-                    found.append(address)
-        except OSError:
-            pass
-    return found
+    return netinfo.own_ipv4()
 
 
 def public_urls(settings: Settings) -> tuple[list[str], list[str]]:
@@ -181,6 +162,7 @@ def health(settings: Settings) -> dict:
         "port": settings.bind_port,
         "urls": urls,
         "hostnames": hostnames,
+        "remote": remote_access.public(settings),
         "pairing": {
             "required": code_required,
             "mode": "code" if code_required else "lan",
@@ -637,6 +619,9 @@ def pair(settings: Settings, payload: dict, client_ip: str = "") -> dict:
         "serverName": server_name,
         "expiresAt": None,
         "requestId": request_row["id"] if request_row is not None else None,
+        # Remote URL and key let a phone that paired on the home Wi-Fi keep
+        # working on mobile data without typing them in by hand.
+        **remote_access.pairing_info(settings),
     }
 
 
@@ -723,6 +708,9 @@ def _item_public(row) -> dict:
         "tags": tags,
         "driveId": (row["drive_id"] if "drive_id" in row.keys() else "") or "",
         "driveLabel": (row["drive_label"] if "drive_label" in row.keys() else "") or "",
+        # "aurora" items are files that already live in the Aurora Library or
+        # Vault and were indexed so Chronicle shows them too.
+        "origin": "aurora" if str(row["id"]).startswith(DRIVE_ITEM_PREFIX) else "chronicle",
     }
 
 
@@ -758,6 +746,142 @@ def _parse_offset(cursor: str | None) -> int:
         raise ChronicleError("invalid_cursor", "That page cursor is not valid.") from None
 
 
+# ---------- Aurora Library photos in Chronicle ----------
+
+DRIVE_ITEM_PREFIX = "drv-"
+DRIVE_SYNC_INTERVAL_SECONDS = 30.0
+_DRIVE_SYNC_STATE: dict[str, float] = {}
+_DRIVE_SYNC_LOCK = threading.Lock()
+
+_DRIVE_MEDIA_TYPES = {
+    ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".gif": "image/gif",
+    ".webp": "image/webp", ".bmp": "image/bmp", ".heic": "image/heic", ".heif": "image/heif",
+    ".tif": "image/tiff", ".tiff": "image/tiff", ".mp4": "video/mp4", ".m4v": "video/mp4",
+    ".mov": "video/quicktime", ".mkv": "video/x-matroska", ".webm": "video/webm",
+    ".3gp": "video/3gpp", ".avi": "video/x-msvideo",
+}
+_DRIVE_SKIP_DIRS = {
+    ".aurora-trash", ".Trash", ".Trash-1000", "$RECYCLE.BIN", "System Volume Information",
+    "lost+found", ".fseventsd", ".Spotlight-V100",
+}
+_DRIVE_SCAN_LIMIT = 50000
+
+
+def invalidate_drive_cache() -> None:
+    """Make the next Chronicle listing pick up an Aurora Vault change at once."""
+    with _DRIVE_SYNC_LOCK:
+        _DRIVE_SYNC_STATE.clear()
+
+
+def _drive_item_id(drive_id: str, rel: str) -> str:
+    return DRIVE_ITEM_PREFIX + hashlib.sha1(f"{drive_id}:{rel}".encode("utf-8")).hexdigest()[:16]
+
+
+def _drive_media_type(name: str) -> str:
+    return _DRIVE_MEDIA_TYPES.get(Path(name).suffix.lower(), "")
+
+
+def _scan_drive_media(root) -> tuple[dict[str, os.stat_result], bool]:
+    found: dict[str, os.stat_result] = {}
+    complete = True
+    base = Path(root.path)
+    try:
+        for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+            dirnames[:] = [name for name in dirnames if name not in _DRIVE_SKIP_DIRS and not name.startswith(".")]
+            for filename in filenames:
+                if filename.startswith(".") or not _drive_media_type(filename):
+                    continue
+                path = Path(dirpath) / filename
+                try:
+                    info = path.stat()
+                except OSError:
+                    continue
+                if not os.path.isfile(path):
+                    continue
+                rel = path.relative_to(base).as_posix()
+                found[rel] = info
+                if len(found) >= _DRIVE_SCAN_LIMIT:
+                    complete = False
+                    break
+            if not complete:
+                break
+    except OSError:
+        return found, False
+    return found, complete
+
+
+def _sync_one_drive(settings: Settings, root) -> None:
+    files, complete = _scan_drive_media(root)
+    if not complete and not files:
+        return
+    stamp = db.utcnow()
+    with db.session(settings) as conn:
+        rows = conn.execute(
+            "SELECT id, drive_path, trashed_at, size_bytes, timestamp FROM chronicle_items "
+            "WHERE drive_id = ? AND type = 'file'",
+            (root.id,),
+        ).fetchall()
+        existing = {str(row["drive_path"] or ""): row for row in rows if row["drive_path"]}
+        for rel, info in files.items():
+            mtime_ms = int(info.st_mtime * 1000)
+            row = existing.get(rel)
+            if row is not None:
+                # Only Aurora-indexed rows follow the file's size and mtime.
+                # Chronicle's own uploads keep the timestamp recorded at commit.
+                if str(row["id"]).startswith(DRIVE_ITEM_PREFIX) and (
+                    int(row["size_bytes"] or 0) != info.st_size
+                    or int(row["timestamp"] or 0) != mtime_ms
+                ):
+                    conn.execute(
+                        "UPDATE chronicle_items SET size_bytes = ?, timestamp = ?, revision = revision + 1, "
+                        "updated_at = ? WHERE id = ?",
+                        (info.st_size, mtime_ms, stamp, row["id"]),
+                    )
+                continue
+            item_id = _drive_item_id(root.id, rel)
+            conn.execute(
+                "INSERT OR IGNORE INTO chronicle_items(id, parent_id, name, mime_type, type, size_bytes, "
+                "timestamp, hash, verified, revision, trashed_at, tags, actor, created_at, updated_at, "
+                "drive_id, drive_label, drive_path) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (item_id, None, Path(rel).name, _drive_media_type(rel), "file", info.st_size, mtime_ms,
+                 None, 1, 1, None, "[]", "aurora", stamp, stamp, root.id, root.name, rel),
+            )
+        if complete:
+            # A file removed from the Aurora Vault leaves Chronicle too. Only
+            # synthetic drv- rows are pruned; Chronicle's own upload rows and
+            # trashed rows are never touched, and no real file is deleted.
+            for rel, row in existing.items():
+                if rel in files or row["trashed_at"] is not None:
+                    continue
+                if not str(row["id"]).startswith(DRIVE_ITEM_PREFIX):
+                    continue
+                conn.execute("DELETE FROM chronicle_album_items WHERE item_id = ?", (row["id"],))
+                conn.execute("DELETE FROM chronicle_items WHERE id = ?", (row["id"],))
+
+
+def _sync_drive_items(settings: Settings, *, force: bool = False) -> None:
+    """Index photos and videos already on the Aurora drives into Chronicle.
+
+    Files uploaded through Aurora's Vault or Library are not in the Chronicle
+    database, so without this pass they never appeared in the phone app.
+    """
+    if (os.environ.get("AURORA_CHRONICLE_INDEX_DRIVES") or "1").strip() == "0":
+        return
+    now = time.monotonic()
+    with _DRIVE_SYNC_LOCK:
+        due = [
+            root for root in _connected_drives(settings)
+            if force or now - _DRIVE_SYNC_STATE.get(root.id, 0.0) >= DRIVE_SYNC_INTERVAL_SECONDS
+        ]
+        for root in due:
+            _DRIVE_SYNC_STATE[root.id] = now
+    for root in due:
+        try:
+            _sync_one_drive(settings, root)
+        except Exception as exc:  # noqa: BLE001 - an index problem must not hide the library
+            log.debug("could not index Aurora files for Chronicle: %s", exc)
+
+
 def list_items(
     settings: Settings,
     *,
@@ -769,6 +893,7 @@ def list_items(
 ) -> dict:
     """List items. A photo/video request or a search covers the archive; a
     plain listing with a parentId covers that folder only."""
+    _sync_drive_items(settings)
     limit = max(1, min(200, int(limit or 100)))
     filter = (filter or "").strip().lower()
     if filter not in FILTERS:
@@ -906,7 +1031,9 @@ def empty_trash(settings: Settings, actor: str = "local") -> dict:
     with db.session(settings) as conn:
         rows = conn.execute("SELECT * FROM chronicle_items WHERE trashed_at IS NOT NULL").fetchall()
         for row in rows:
-            if row["type"] == "file":
+            if row["type"] == "file" and not str(row["id"]).startswith(DRIVE_ITEM_PREFIX):
+                # Indexed Aurora Library files are real originals: emptying
+                # Chronicle's trash removes only the index entry, never the file.
                 try:
                     path = _item_path(settings, row)
                     if path.is_file():

@@ -20,6 +20,7 @@ from . import policy
 
 MAX_REQUEST = 64 * 1024
 SOCKET_PATH = Path(os.environ.get("AURORA_HELPER_SOCKET", "/run/aurora/helper.sock"))
+_META: dict | None = None
 
 
 def log(message: str) -> None:
@@ -107,8 +108,27 @@ def handle_connection(conn: socket.socket, address: str) -> None:
             pass
 
 
+def _helper_meta() -> dict:
+    """Version and mount namespace, attached to every reply for diagnostics."""
+    global _META
+    if _META is None:
+        try:
+            from . import __version__
+        except Exception:  # noqa: BLE001
+            __version__ = "unknown"
+        namespace = "unknown"
+        try:
+            if os.name == "posix":
+                namespace = "private" if policy.mount_namespace_private() else "host"
+        except Exception:  # noqa: BLE001
+            pass
+        _META = {"version": __version__, "protocol": policy.PROTOCOL, "mountNamespace": namespace}
+    return dict(_META)
+
+
 def _send(conn: socket.socket, payload: dict) -> None:
     try:
+        payload.setdefault("helper", _helper_meta())
         conn.sendall((json.dumps(payload) + "\n").encode("utf-8"))
     except OSError:
         pass

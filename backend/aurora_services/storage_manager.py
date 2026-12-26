@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 
 from aurora_api import db
-from aurora_api.config import Settings
+from aurora_api.config import APP_VERSION, Settings
 
 from . import proc, storage
 
@@ -101,6 +101,25 @@ def run_check(settings: Settings, actor: str = "system", *, include_logs: bool =
             _check(checks, "helper_socket", "Helper socket", "warn",
                    f"{helper_socket} is missing.",
                    "Check: systemctl status aurora-helper")
+        info = storage._helper_call(settings, {"action": "helper.info", "params": {}}, timeout=5.0)
+        if isinstance(info, dict) and info.get("ok"):
+            detail = info.get("result") or {}
+            helper_version = str(detail.get("version") or "")
+            namespace = str(detail.get("mountNamespace") or "unknown")
+            if helper_version and APP_VERSION and helper_version != APP_VERSION:
+                _check(checks, "helper_version", "Helper version", "warn",
+                       f"The installed helper is {helper_version}, but Aurora is {APP_VERSION}.",
+                       "Run: sudo bash deploy/update.sh   (installs the current helper and service units)")
+            elif helper_version:
+                _check(checks, "helper_version", "Helper version", "ok",
+                       f"Helper {helper_version} matches Aurora {APP_VERSION}.")
+            if namespace == "private":
+                _check(checks, "helper_namespace", "Helper mount namespace", "error",
+                       "The helper has a private mount namespace, so its mounts cannot be seen by Aurora.",
+                       "Run: sudo bash deploy/update.sh   (installs deploy/aurora-helper.service)")
+            elif namespace == "host":
+                _check(checks, "helper_namespace", "Helper mount namespace", "ok",
+                       "The helper shares the host mount namespace.")
 
     # 2. Mount root permissions
     mount_root = settings.mount_root
@@ -176,6 +195,12 @@ def run_check(settings: Settings, actor: str = "system", *, include_logs: bool =
             _check(checks, f"mount_{volume.stable_id}", f"{name} mount", "warn",
                    f"{name} is connected but not mounted.",
                    "Use Mount in Storage, or check the auto-mount setting for this drive.")
+            continue
+        if volume.host_only_mount:
+            _check(checks, f"mount_{volume.stable_id}", f"{name} mount", "warn",
+                   f"{name} is mounted at {volume.mountpoint}, but Aurora's service unit cannot see the mount. "
+                   "Free space is unavailable until the service unit is updated.",
+                   "Run: sudo bash deploy/update.sh   (installs the current aurora-api.service unit), then reload Storage.")
             continue
         percent = _disk_percent(volume)
         if volume.read_only:

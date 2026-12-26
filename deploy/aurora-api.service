@@ -56,7 +56,7 @@ TimeoutStopSec=25
 # host mount namespace, like the helper, so lsblk and /proc/self/mountinfo show
 # exactly what the helper mounted. The real boundary is unchanged: the API runs
 # as the unprivileged service user and /opt/aurora stays root-owned.
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 RestrictNamespaces=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=no

@@ -200,13 +200,46 @@ def _is_under(path: str | Path, root: Path) -> bool:
     return resolved != root_resolved and resolved.is_relative_to(root_resolved)
 
 
+def _block_devno(device: str) -> str:
+    """``major:minor`` of a block device from sysfs, or '' when unavailable."""
+    name = os.path.basename(device.rstrip("/"))
+    if not name:
+        return ""
+    try:
+        return (Path("/sys/class/block") / name / "dev").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
 def _device_mountpoints(device: str) -> list[str]:
     want = os.path.realpath(device)
+    want_base = os.path.basename(want)
+    devno = _block_devno(device)
+    mounts = _list_mounts()
+    mount_points = {mount_point for mount_point, _source in mounts}
+    devno_points: set[str] = set()
+    if devno:
+        for entry in _list_mount_entries():
+            if entry.get("devno") == devno and entry.get("mountpoint") in mount_points:
+                devno_points.add(entry["mountpoint"])
     points: list[str] = []
-    for mount_point, source in _list_mounts():
+    for mount_point, source in mounts:
         if not mount_point or mount_point == "/":
             continue
-        if source and os.path.realpath(source) == want:
+        matched = mount_point in devno_points
+        if not matched and source and source.startswith("/"):
+            try:
+                matched = os.path.realpath(source) == want
+            except OSError:
+                matched = False
+            if not matched and os.path.basename(source.rstrip("/")) == want_base:
+                matched = True
+        if not matched and source and not source.startswith("/") and source.strip():
+            # FUSE and helper mounts can name the source by label or device
+            # name only, for example CHILLDRIVE or sda1.
+            if source.strip() in {want_base, os.path.basename(device.rstrip("/"))}:
+                matched = True
+        if matched and mount_point not in points:
             points.append(mount_point)
     return points
 
@@ -838,7 +871,25 @@ def op_app_package(ctx: Context, params: dict, peer: str = "") -> dict:
     return {"package": package, "action": action, "ok": True}
 
 
+def op_helper_info(ctx: Context, params: dict, peer: str = "") -> dict:
+    from . import __version__
+
+    return {
+        "version": __version__,
+        "protocol": PROTOCOL,
+        "mountNamespace": "private" if mount_namespace_private() else "host",
+        "mountRoot": str(ctx.mount_root),
+    }
+
+
+def op_storage_mounts(ctx: Context, params: dict, peer: str = "") -> dict:
+    """The helper's mount table, so the API can report a mount it cannot see."""
+    return {"entries": _list_mount_entries()}
+
+
 OPERATIONS = {
+    "helper.info": op_helper_info,
+    "storage.mounts": op_storage_mounts,
     "storage.mount": op_storage_mount,
     "storage.unmount": op_storage_unmount,
     "storage.eject": op_storage_eject,

@@ -135,6 +135,10 @@ class Volume:
     used: int | None = None
     free: int | None = None
     mountpoint: str | None = None
+    # True when the helper sees the mount in the host namespace but this
+    # service cannot see it (a stale sandboxed service unit). The drive is
+    # mounted; its free space is unknown until the unit is updated.
+    host_only_mount: bool = False
     # Saved path for this stable identity, so a drive keeps the same mount
     # location across reboots and label edits (see mount_target_for).
     mount_path: str = ""
@@ -283,15 +287,46 @@ def _kernel_mount_matches(entry: dict, volume: Volume, devno: str) -> bool:
     """
     source = entry.get("source") or ""
     device = volume.device or ""
-    if source and device and source.startswith("/"):
-        try:
-            if os.path.realpath(source) == os.path.realpath(device):
-                return True
-        except OSError:
-            pass
+    if source and device:
+        if source.startswith("/"):
+            try:
+                if os.path.realpath(source) == os.path.realpath(device):
+                    return True
+            except OSError:
+                pass
+        # A label-based or helper-based source can carry only the device name.
+        if os.path.basename(source.rstrip("/")) == os.path.basename(device.rstrip("/")):
+            return True
     if devno and entry.get("devno") == devno:
         return True
     return False
+
+
+def _helper_mount_entries(settings: Settings) -> list[dict]:
+    """Mount entries only the privileged helper can see.
+
+    A stale service unit can hide the helper's mounts from this process. The
+    drive is still mounted, so asking the helper keeps the card honest and says
+    how to fix the service unit.
+    """
+    if not platform_info.helper_available():
+        return []
+    try:
+        reply = _helper_call(settings, {"action": "storage.mounts", "params": {}}, timeout=2.0)
+    except Exception:  # noqa: BLE001 - discovery must not fail on a helper problem
+        return []
+    if not isinstance(reply, dict) or not reply.get("ok"):
+        return []
+    entries = (reply.get("result") or {}).get("entries")
+    if not isinstance(entries, list):
+        return []
+    found: list[dict] = []
+    for item in entries:
+        if isinstance(item, dict) and item.get("mountpoint"):
+            entry = dict(item)
+            entry["_host_only"] = True
+            found.append(entry)
+    return found
 
 
 def apply_kernel_mounts(settings: Settings, volumes: list[Volume]) -> list[Volume]:
@@ -307,9 +342,21 @@ def apply_kernel_mounts(settings: Settings, volumes: list[Volume]) -> list[Volum
     """
     if not sys.platform.startswith("linux") or not volumes:
         return volumes
-    mounts = _kernel_mounts()
-    if not mounts:
+    mounts = [dict(entry, _host_only=False) for entry in _kernel_mounts()]
+    if not mounts and not platform_info.helper_available():
         return volumes
+    visible = {entry.get("mountpoint") for entry in mounts}
+    hidden: list[dict] | None = None
+
+    def hidden_mounts() -> list[dict]:
+        nonlocal hidden
+        if hidden is None:
+            hidden = [
+                entry for entry in _helper_mount_entries(settings)
+                if entry.get("mountpoint") not in visible
+            ]
+        return hidden
+
     root = settings.mount_root
     for volume in volumes:
         if volume.demo or volume.system:
@@ -317,27 +364,60 @@ def apply_kernel_mounts(settings: Settings, volumes: list[Volume]) -> list[Volum
         devno = _device_devno(volume.name)
         matches = [entry for entry in mounts if _kernel_mount_matches(entry, volume, devno)]
         if not matches:
+            matches = [entry for entry in hidden_mounts() if _kernel_mount_matches(entry, volume, devno)]
+        if not matches:
+            # A helper mount can use a label as its source; the saved mount
+            # path (or the target Aurora would choose) still identifies it.
+            wanted = {p for p in (volume.mount_path, volume.mountpoint) if p}
+            if wanted:
+                matches = [
+                    entry for entry in (mounts + hidden_mounts())
+                    if entry.get("mountpoint") in wanted
+                ]
+        if not matches:
             continue
         managed = [
             entry for entry in matches
             if entry["mountpoint"] and entry["mountpoint"] != str(root)
             and _inside(Path(entry["mountpoint"]), root)
         ]
+        # A visible mount wins over a helper-only one at the same place.
+        managed.sort(key=lambda entry: bool(entry.get("_host_only")))
+        preferred = volume.mount_path or ""
         if managed:
             chosen = next(
                 (entry for entry in managed if entry["mountpoint"] == volume.mountpoint),
-                managed[0],
-            )
+                None,
+            ) or next(
+                (entry for entry in managed if preferred and entry["mountpoint"] == preferred),
+                None,
+            ) or managed[0]
         elif volume.mountpoint:
             chosen = next((entry for entry in matches if entry["mountpoint"] == volume.mountpoint), None)
+        elif preferred:
+            chosen = next((entry for entry in matches if entry["mountpoint"] == preferred), None)
         else:
             chosen = matches[0]
         if chosen is None:
             continue
-        if volume.mountpoint != chosen["mountpoint"] or volume.used is None:
-            volume.mountpoint = chosen["mountpoint"]
+        host_only = bool(chosen.get("_host_only"))
+        moved = volume.mountpoint != chosen["mountpoint"]
+        volume.mountpoint = chosen["mountpoint"]
+        volume.host_only_mount = host_only
+        if host_only:
+            # Never show the size of the filesystem that happens to sit under
+            # a mount this process cannot see.
+            volume.used, volume.free = None, None
+        elif moved or volume.used is None:
             volume.used, volume.free = _disk_usage(chosen["mountpoint"])
         volume.read_only = bool(chosen["read_only"])
+        warning_prefix = "The drive is mounted at this path, but Aurora's service cannot see the mount."
+        volume.warnings = [w for w in volume.warnings if not w.startswith(warning_prefix)]
+        if host_only:
+            volume.warnings.append(
+                warning_prefix
+                + " Run sudo bash deploy/update.sh on the Pi to install the current service unit, then reload this page."
+            )
     return volumes
 
 
@@ -1036,7 +1116,6 @@ def discover(
     else:
         volumes, filtered = external_mass_storage(volumes)
         _last_filtered[:] = filtered
-        apply_kernel_mounts(settings, volumes)
 
     for volume in volumes:
         if volume.demo:
@@ -1055,9 +1134,16 @@ def discover(
             # flag is always reported truthfully.
             if not volume.mountpoint:
                 volume.read_only = volume.read_only or bool(record["read_only"])
-        if sys.platform.startswith("linux") and not volume.demo:
+    if not demo:
+        # After policy is attached: the saved mount_path helps identify a
+        # helper-only mount whose source is a label rather than a device path.
+        apply_kernel_mounts(settings, volumes)
+    for volume in volumes:
+        if volume.demo:
+            continue
+        if sys.platform.startswith("linux"):
             _derive_linux_state(volume, settings)
-        elif not volume.demo:
+        else:
             volume.capabilities.setdefault("mount", False)
             volume.state = volume.state or "unsupported"
     _touch_volumes(settings, volumes)
@@ -1427,6 +1513,14 @@ def mount(settings: Settings, stable_id: str, actor: str) -> dict:
     # Identity is re-read from the kernel immediately before acting.
     volume = find_volume(settings, stable_id, fresh=True)
     if volume.mountpoint:
+        if volume.host_only_mount:
+            raise StorageError(
+                "mount_not_visible",
+                f"{volume.display_name} is already mounted at {volume.mountpoint}, but Aurora's "
+                "service cannot see the mount because its systemd unit is out of date. Run "
+                "`sudo bash deploy/update.sh` on the Pi to install the current service unit, then reload Storage.",
+                409,
+            )
         if _inside(Path(volume.mountpoint), settings.mount_root):
             return _adopt_managed_mount(settings, volume, actor)
         # The system already mounted it: Aurora uses it where it is.

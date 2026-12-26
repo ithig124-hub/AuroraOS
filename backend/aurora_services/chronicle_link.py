@@ -36,7 +36,7 @@ from pathlib import Path
 
 from aurora_api import db
 from aurora_api.config import Settings
-from aurora_services import chronicle, chronicle_mdns
+from aurora_services import chronicle, chronicle_mdns, remote_access
 
 log = logging.getLogger("aurora.chronicle_link")
 
@@ -55,18 +55,9 @@ def _now_iso() -> str:
 
 
 def _own_ips() -> list[str]:
-    ips: list[str] = []
-    try:
-        import psutil
+    from aurora_services import netinfo
 
-        for entries in psutil.net_if_addrs().values():
-            for entry in entries:
-                if entry.family == socket.AF_INET and not entry.address.startswith("127."):
-                    if entry.address not in ips:
-                        ips.append(entry.address)
-    except Exception:  # noqa: BLE001 - discovery must not fail on a missing reading
-        pass
-    return ips
+    return netinfo.own_ipv4()
 
 
 def _normalise_base(value: str) -> str:
@@ -477,6 +468,7 @@ def public_status(settings: Settings, state: dict) -> dict:
                 "advertised": bool(mdns_info.get("running")),
                 "reason": str(mdns_info.get("reason") or ""),
             },
+            "remote": remote_access.public(settings),
             "checkedNow": _now_iso(),
         }
     )
@@ -494,9 +486,13 @@ def status_snapshot(app) -> dict:
     try:
         link = getattr(app.state, "chronicle_link", None)
         if link is not None:
-            return link.snapshot()
-        stored = _read_state(settings)
-        return stored if isinstance(stored, dict) else waiting_state(settings)
+            state = link.snapshot()
+        else:
+            stored = _read_state(settings)
+            state = stored if isinstance(stored, dict) else waiting_state(settings)
+        # Merge live device presence so the top bar and status endpoint show a
+        # phone that just called in, without waiting for the next loop tick.
+        return with_live_devices(settings, state)
     except Exception as exc:  # noqa: BLE001 - status must always answer
         log.warning("could not read Chronicle status snapshot: %s", exc)
         return waiting_state(settings)

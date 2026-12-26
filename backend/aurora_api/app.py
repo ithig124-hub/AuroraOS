@@ -23,6 +23,7 @@ from aurora_services import (
     metrics,
     platform_info,
     push,
+    remote_access,
     storage as storage_service,
     storage_manager,
     updater,
@@ -261,8 +262,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # the inline-script hashes belong to that exact build.
     aether_policy = aether_content_security_policy(settings.frontend_dist / AETHER_ROOT)
 
+    @app.api_route(remote_access.LOGIN_PATH, methods=["GET", "POST"], include_in_schema=False)
+    async def remote_login(request: Request):
+        return await remote_access.login(request, request.app.state.settings)
+
     @app.middleware("http")
     async def security_middleware(request: Request, call_next):
+        refusal = remote_access.guard(request, request.app.state.settings)
+        if refusal is not None:
+            return refusal
         if request.method in UNSAFE_METHODS:
             origin = request.headers.get("origin")
             host = request.headers.get("host", "")

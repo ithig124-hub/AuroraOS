@@ -74,6 +74,7 @@ export type Volume = {
   free: number | null;
   percent: number | null;
   mountpoint: string | null;
+  host_only_mount?: boolean;
   read_only: boolean;
   removable: boolean;
   hotplug: boolean;

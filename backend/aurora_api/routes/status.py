@@ -11,7 +11,7 @@ from fastapi import APIRouter, Request
 
 from .. import db
 from ..config import APP_NAME, APP_VERSION
-from aurora_services import chronicle_link
+from aurora_services import chronicle_link, netinfo
 
 router = APIRouter(prefix="/status", tags=["status"])
 
@@ -35,72 +35,18 @@ def _identity(settings) -> tuple[str, str]:
 
 
 def _wifi_state() -> dict:
-    """Best honest reading of the LAN link, from psutil only."""
-    state = {
-        "connected": False,
-        "kind": "offline",
-        "interface": None,
-        "address": None,
-        "ssid": None,
-        "label": "Offline",
-    }
+    """Best honest reading of the LAN link, with a netlink-free fallback."""
     try:
-        import psutil
-
-        stats = psutil.net_if_stats()
-        addrs = psutil.net_if_addrs()
+        return netinfo.primary_link()
     except Exception:  # noqa: BLE001 - a missing reading is reported as offline
-        return state
-    candidates: list[tuple[int, str, str]] = []
-    for name, info in stats.items():
-        if name == "lo" or not info.isup:
-            continue
-        v4 = next(
-            (
-                entry.address
-                for entry in addrs.get(name, [])
-                if entry.family == socket.AF_INET and not entry.address.startswith("127.")
-            ),
-            None,
-        )
-        if not v4:
-            continue
-        if name.startswith(("wl", "wifi")):
-            priority = 0
-        elif name.startswith(("eth", "en")):
-            priority = 1
-        else:
-            priority = 2
-        candidates.append((priority, name, v4))
-    if not candidates:
-        return state
-    _, name, address = sorted(candidates)[0]
-    kind = "wifi" if name.startswith(("wl", "wifi")) else ("ethernet" if name.startswith(("eth", "en")) else "network")
-    ssid = None
-    if kind == "wifi":
-        iwgetid = shutil.which("iwgetid")
-        if iwgetid:
-            try:
-                result = subprocess.run(
-                    [iwgetid, "-r", name], capture_output=True, text=True, timeout=1, check=False
-                )
-                ssid = (result.stdout or "").strip() or None
-            except (OSError, subprocess.SubprocessError):
-                ssid = None
-    if kind == "wifi":
-        label = ssid or "Wi-Fi"
-    elif kind == "ethernet":
-        label = "Ethernet"
-    else:
-        label = name
-    return {
-        "connected": True,
-        "kind": kind,
-        "interface": name,
-        "address": address,
-        "ssid": ssid,
-        "label": label,
-    }
+        return {
+            "connected": False,
+            "kind": "offline",
+            "interface": None,
+            "address": None,
+            "ssid": None,
+            "label": "Offline",
+        }
 
 
 def _battery_state() -> dict:
@@ -148,6 +94,20 @@ def status_bar(request: Request) -> dict:
         "battery": _battery_state(),
         "chronicle": chronicle,
     }
+
+
+@router.get("/remote")
+def remote_status(request: Request) -> dict:
+    """Remote access state, including the key so the owner can copy it.
+
+    Remote requests must already carry the key (middleware); local requests
+    are trusted like every other Aurora setting.
+    """
+    from aurora_services import remote_access
+
+    state = remote_access.status(request.app.state.settings)
+    return {"enabled": state["enabled"], "configured": bool(state["enabled"] and state["url"]),
+            "url": state["url"], "key": state["key"], "provider": state["provider"]}
 
 
 @router.get("")
