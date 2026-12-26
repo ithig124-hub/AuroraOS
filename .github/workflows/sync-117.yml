@@ -1,0 +1,86 @@
+name: Sync 1.0.17
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Download and verify ZIP
+        run: |
+          set -euo pipefail
+          curl -fsSL -A "Mozilla/5.0" -e "https://qu.ax/lv7Nu" "https://qu.ax/x/lv7Nu.zip" -o "$RUNNER_TEMP/ODYSSEY-AuroraOS-1.0.17.zip"
+          echo "a8ab56f70bc172b8835850298ca345f9f59afc5b90a187eba56694b71ba6e1a0  $RUNNER_TEMP/ODYSSEY-AuroraOS-1.0.17.zip" | sha256sum -c -
+          rm -rf "$RUNNER_TEMP/unzip"
+          mkdir -p "$RUNNER_TEMP/unzip"
+          unzip -q "$RUNNER_TEMP/ODYSSEY-AuroraOS-1.0.17.zip" -d "$RUNNER_TEMP/unzip"
+          test "$(cat "$RUNNER_TEMP/unzip/aurora-1.0.17/VERSION")" = "1.0.17"
+      - name: Copy into repo and commit
+        run: |
+          set -euo pipefail
+          rsync -a --delete --exclude='.git' --exclude='.github' --exclude='.gitignore' "$RUNNER_TEMP/unzip/aurora-1.0.17/" ./
+          rm -f .github/workflows/sync-117.yml
+          git config user.name "Ithiel Dwumfour"
+          git config user.email "ithiel@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "ODYSSEY 1.0.17: Fix Terminal one-time setup prompt handling, real error output and passwordless check"
+            git push origin HEAD:main
+          fi
+          echo "NEW_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "ZIP=$RUNNER_TEMP/ODYSSEY-AuroraOS-1.0.17.zip" >> "$GITHUB_ENV"
+      - name: Create release and upload asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/notes.md" <<'EOF'
+          ODYSSEY AuroraOS 1.0.17 fixes the Terminal page one-time setup that said the Pi administrator username or password was not correct even when the password was right, and hid the real output. Download **ODYSSEY-AuroraOS-1.0.17.zip** below, or from the mirror: https://qu.ax/lv7Nu (direct file needs the mirror page as referer).
+
+          ## What was wrong
+          - The setup helper drove real `su` and `sudo` prompts on a private PTY. Its prompt check only accepted one exact shape at the very end of the buffer, so a `[sudo] password for ithiel:` prompt inside a larger chunk or without a trailing space could be missed. The password was typed the instant the prompt appeared, and some PAM helpers flush pending terminal input right after printing the prompt.
+          - Every failure that matched a broad auth-failed pattern, including `is not in the sudoers file` and `a password is required`, was reported as a wrong username or password.
+          - The Terminal page only loaded bootstrap.log while it was polling. After a reload, or when the page opened on a failed state, the card said "No output was recorded" and hid the real error. The helper did not save the last output in the state file either.
+
+          ## What 1.0.17 changes
+          - **Prompt handling:** the helper accepts `Password:`, `[sudo] password for ithiel:` (with or without a trailing space), common translated prompts, prompts inside larger chunks and prompts split across chunks, and it waits 0.15 s after a prompt before typing the password so a terminal flush cannot discard it.
+          - **Real errors, not a wrong-password guess:** a sudoers failure now says the account is not allowed to use sudo; a missing prompt or TTY problem names the step; the final state carries `step`, `prompts_answered` and the last 1500 characters of terminal output; and any echoed password is masked before it reaches the log, state or error.
+          - **Terminal page:** loads the saved setup output on open, shows "Last step: ..." and the output in the failure card, and shows the two commands to run over SSH when the one-time setup keeps failing.
+          - **Check setup (no password):** a new read-only check (`GET /api/v1/terminal/bootstrap/preflight`) reports the no-new-privileges flag, `su` and `sudo` presence, whether the Pi account is in the sudo/wheel/admin group, PAM `su` limits, the privileged helper/sudo rule and the updater script, plus the last setup output. It needs no password and changes nothing.
+          - Version bumped to 1.0.17.
+
+          ## Steps for Ithiel
+          ### First update to 1.0.17 (one time)
+          The old 1.0.16 Terminal page still has the old setup helper. Update in one of these ways:
+          - In Aurora: **Settings -> Update Centre -> Check for updates -> Update now**. If Update Centre can apply the full update, it installs 1.0.17 and the helper together.
+          - Or over SSH on the Pi (recommended if Update Centre cannot update):
+            ```
+            curl -fsSL https://raw.githubusercontent.com/ithig124-hub/AuroraOS/v1.0.17/deploy/aurora-update.sh -o /tmp/aurora-update
+            sudo bash /tmp/aurora-update
+            ```
+          - Or from the ZIP: unzip `ODYSSEY-AuroraOS-1.0.17.zip`, `cd aurora-1.0.17`, `sudo bash deploy/update.sh`.
+
+          ### Then on the Terminal page (System -> Terminal)
+          1. Open `http://homecloud.local:8788/#/terminal` and reload with Ctrl+Shift+R.
+          2. If the **One-time setup** card is still shown, type the Pi login name `ithiel` and its password and press **Download and run one-time setup**.
+          3. If it fails again, read the new **Last step** line and output box. Press **Check setup (no password)** to see the real blocking check (for example NoNewPrivileges=yes, `ithiel` not in the sudo group, or a PAM su limit) and its exact fix.
+          4. If the check cannot be fixed from the page, copy the two commands shown in the failure card and run them over SSH on the Pi as an account that can use sudo:
+            ```
+            curl -fsSL https://raw.githubusercontent.com/ithig124-hub/AuroraOS/v1.0.17/deploy/aurora-update.sh -o /tmp/aurora-update
+            sudo bash /tmp/aurora-update
+            ```
+          5. When the helper and sudo rule are installed, the card disappears. Later updates use `sudo aurora-update` or Update Centre, with no password.
+
+          ## Check
+          - `curl -s http://homecloud.local:8788/api/health` must show `"version":"1.0.17"`.
+          - `GET /api/v1/terminal/bootstrap/preflight?user=ithiel` returns the password-free checks and the SSH commands.
+          - Tests: `tests/test_web_terminal.py` (including chunked prompts, Armbian-style sudo prompt, sudoers misclassification and preflight) and `tests/test_privileged_update.py` pass.
+
+          SHA-256: `a8ab56f70bc172b8835850298ca345f9f59afc5b90a187eba56694b71ba6e1a0`
+          EOF
+          gh release view v1.0.17 --repo ithig124-hub/AuroraOS >/dev/null 2>&1 || gh release create v1.0.17 --repo ithig124-hub/AuroraOS --target "$NEW_SHA" --title "ODYSSEY AuroraOS 1.0.17 - Fix Terminal one-time setup and show the real error" --notes-file "$RUNNER_TEMP/notes.md" --latest
+          gh release upload v1.0.17 "$ZIP" --repo ithig124-hub/AuroraOS --clobber
