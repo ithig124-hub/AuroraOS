@@ -1,0 +1,66 @@
+name: Sync 1.0.15
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Download and verify ZIP
+        run: |
+          set -euo pipefail
+          curl -fsSL -A "Mozilla/5.0" -e "https://qu.ax/KF1dW" "https://qu.ax/x/KF1dW.zip" -o "$RUNNER_TEMP/ODYSSEY-AuroraOS-1.0.15.zip"
+          echo "af569b595ae9faf7f85b94a0292ea2a8ea91498aab0d7984c2ed84dc98ad10e3  $RUNNER_TEMP/ODYSSEY-AuroraOS-1.0.15.zip" | sha256sum -c -
+          rm -rf "$RUNNER_TEMP/u" && mkdir -p "$RUNNER_TEMP/u"
+          unzip -q "$RUNNER_TEMP/ODYSSEY-AuroraOS-1.0.15.zip" -d "$RUNNER_TEMP/u"
+          test "$(cat "$RUNNER_TEMP/u/aurora-1.0.15/VERSION")" = "1.0.15"
+          bash -n "$RUNNER_TEMP/u/aurora-1.0.15/deploy/update.sh"
+          bash -n "$RUNNER_TEMP/u/aurora-1.0.15/deploy/aurora-update.sh"
+          bash -n "$RUNNER_TEMP/u/aurora-1.0.15/deploy/install.sh"
+          test -f "$RUNNER_TEMP/u/aurora-1.0.15/backend/aurora_services/terminal.py"
+          test -f "$RUNNER_TEMP/u/aurora-1.0.15/frontend/src/pages/Terminal.tsx"
+      - name: Copy into repo and commit
+        run: |
+          set -euo pipefail
+          rsync -a --delete --exclude='.git' --exclude='.github' --exclude='.gitignore' "$RUNNER_TEMP/u/aurora-1.0.15/" ./
+          rm -f .github/workflows/sync-115.yml
+          git config user.name "Ithiel Dwumfour"
+          git config user.email "ithiel@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "ODYSSEY 1.0.15: browser Terminal with safe updates and one-time setup"
+            git push origin HEAD:main
+          fi
+          echo "NEW_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+      - name: Create release and upload asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/notes.md" <<'EOF'
+          ODYSSEY AuroraOS 1.0.15 adds the browser Terminal for the Pi, so a one-time setup or sudo aurora-update needs no keyboard, monitor or SSH.
+
+          Download **ODYSSEY-AuroraOS-1.0.15.zip** below, or from Google Drive: https://drive.google.com/file/d/1epdKU-apmlofy1ccTgcGsxu1ehGBf3aR/view
+
+          - Terminal page (#/terminal, System -> Terminal or More -> Terminal): a real bash shell on the Pi as the aurora service user through an authenticated WebSocket + PTY. Separate WebSocket auth: LAN trust on the home network, or the remote key (X-Aurora-Key header or aurora_key cookie) plus a same-origin Origin check through the Cloudflare Worker. Never a root shell.
+          - Strict command policy: only sudo aurora-update (with --check, --dry-run or --allow-downgrade), sudo bash /tmp/aurora-update (one-time setup) and the update script check are privileged. Other sudo, su, pkexec, doas and hidden shell tricks are refused. Dangerous shell commands ask for confirmation first.
+          - Limits and logging: session ends after 10 minutes idle or 2 hours; commands time out (120 s shell, 1200 s update); output is capped per command and per session; session open/close, every command, refusals and setup results go to the audit log with the caller address. Passwords are never logged.
+          - One-time setup for 1.0.13: the Terminal page has a card that asks once for the normal Pi login name and password, starts a detached helper, answers the real su and sudo prompts on a private PTY with echo off, rate-limits 5 tries per 10 minutes per IP, and runs only the fixed Aurora updater script. After it finishes, sudo aurora-update, the Terminal buttons and Update Centre all do passwordless full updates. The previous curl + sudo bash /tmp/aurora-update command also works inside Terminal; SSH is unchanged.
+          - Cloudflare Worker proxies WebSocket upgrades correctly and forwards x-aurora-client-ip. Sudo rules for /usr/local/bin/aurora-update added to install.sh, update.sh and the helper policy.
+          - Chronicle is unchanged at 1.2.4. All 1.0.14 update, Storage and Chronicle fixes stay.
+
+          Steps on a Pi still on 1.0.13 (no keyboard or SSH needed):
+          1. In the old Aurora page: Settings -> Update Centre -> Check for updates -> Update now. This installs the 1.0.15 app files only (the old helper cannot replace itself).
+          2. Reload, then open Terminal (System -> Terminal or More -> Terminal). In One-time setup, type the Pi login and password and press Download and run one-time setup. Wait for Setup finished; the page reconnects after the restart.
+          3. Press Install latest update or type sudo aurora-update.
+
+          From a fresh ZIP: unzip ODYSSEY-AuroraOS-1.0.15.zip, cd aurora-1.0.15, sudo bash deploy/setup.sh. Check: curl -s http://homecloud.local:8788/api/health must show "version":"1.0.15".
+
+          SHA-256: af569b595ae9faf7f85b94a0292ea2a8ea91498aab0d7984c2ed84dc98ad10e3
+          EOF
+          gh release create v1.0.15 --repo ithig124-hub/AuroraOS --target "$NEW_SHA" --title "ODYSSEY AuroraOS 1.0.15 - Browser Terminal and one-time setup" --notes-file "$RUNNER_TEMP/notes.md" --latest
+          gh release upload v1.0.15 "$RUNNER_TEMP/ODYSSEY-AuroraOS-1.0.15.zip" --repo ithig124-hub/AuroraOS --clobber
