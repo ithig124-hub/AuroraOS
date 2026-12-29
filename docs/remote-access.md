@@ -1,5 +1,43 @@
 # Aurora remote access (Cloudflare tunnel)
 
+## 1.0.18: one-time bridge setup from the Terminal page
+
+- **System -> Terminal** has a **Remote access** card. Type the bridge address
+  (for example `https://aurora-home.dualcore-connect.workers.dev`) and the
+  bridge key, then press **Save key and set up**. Aurora saves them in
+  `/var/lib/aurora/remote-access.json`, installs `cloudflared` if needed,
+  writes the tunnel runner, enables `aurora-tunnel.service` at boot, starts it,
+  waits for the https link through Cloudflare and shows the link. The LAN
+  address is not changed.
+- `sudo aurora-remote-setup` in the Terminal does the check again with the saved
+  address and key (no arguments). Over SSH it can take
+  `--url https://... --key <bridge-key>` once. It never prints the key and
+  needs no Cloudflare API token.
+- `POST /api/v1/remote-access/verify` (used by the card and the **Check https
+  link** button) polls `https://<bridge>/api/chronicle/v1/health` with the saved
+  key for up to 60 s and reports the real result.
+- The Worker `aurora-home` is locked down: the bridge key is required as
+  `X-Aurora-Key`, as the `aurora_key` cookie from its sign-in page, or once as
+  `?aurora_key=` (then the Worker redirects to a clean address and sets the
+  HttpOnly, Secure, SameSite=Lax session cookie). Only Aurora paths are
+  forwarded (`/`, `/index.html`, `/remote-login`, `/logo.svg`, `/favicon.*`,
+  `/assets/`, `/aether/`, `/wallpapers/`, `/api/`); other paths get 404 and
+  unsupported methods get 405. WebSocket upgrades are allowed only on
+  `/api/v1/terminal/ws`. Bodies over 16 MiB are refused; Chronicle sends 4 MiB
+  chunks. The Worker only proxies to the public https tunnel origin saved by an
+  authenticated `/__aurora/register`; it refuses `workers.dev`, IP literals and
+  `localhost` as targets.
+- Aurora still applies its own remote key check (and the on/off switch) on the
+  Pi: every remote request carries `x-aurora-key`, so a Worker key that does not
+  match the Pi, or remote access turned off, is refused by Aurora itself.
+- The tunnel runner re-registers the quick tunnel URL with the Worker every
+  minute and on every start, so the stable workers.dev address still reaches
+  the Pi after a reboot even when cloudflared gets a new quick tunnel URL.
+- Chronicle v1 adds `DELETE /api/chronicle/v1/items/{id}` (soft-delete, same as
+  `POST /trash`) and `DELETE /api/chronicle/v1/trash` (empty the trash, same as
+  `POST /trash/empty`). Uploads, verification, download and delete all work
+  through the https bridge address with the bridge key.
+
 Aurora is built for a trusted home network with no login. To reach it from
 mobile data, put a Cloudflare tunnel in front of it and give Aurora a remote
 key. Requests that arrive through Cloudflare must carry that key. Requests on

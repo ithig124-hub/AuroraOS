@@ -205,6 +205,16 @@ def test_policy_allows_only_the_listed_update_forms(tmp_path, monkeypatch):
     for bad in ("sudo aurora-update --help", "sudo aurora-update --check --check"):
         with pytest.raises(terminal.TerminalError):
             terminal.plan_command(bad)
+    # Remote access one-time setup is allowed only as the fixed no-argument command.
+    remote_setup = _write_exec(tmp_path / "bin" / "aurora-remote-setup", "#!/usr/bin/env bash\necho remote setup ran\n")
+    monkeypatch.setenv("AURORA_TERMINAL_REMOTE_SETUP_BIN", str(remote_setup))
+    remote_plan = terminal.plan_command("sudo aurora-remote-setup")
+    assert remote_plan.kind == "remote_setup" and remote_plan.confirm is True
+    assert remote_plan.argv[-1] == str(remote_setup)
+    for bad_remote in ("sudo aurora-remote-setup --url https://evil.example", "sudo aurora-remote-setup; id"):
+        with pytest.raises(terminal.TerminalError):
+            terminal.plan_command(bad_remote)
+    assert terminal.plan_command("sudo aurora-remote-setup").kind == "remote_setup"
     dangerous = terminal.plan_command("rm -rf /tmp/some-folder")
     assert dangerous.kind == "shell" and dangerous.confirm is True
     assert "deletes" in dangerous.confirm_reason

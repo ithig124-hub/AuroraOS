@@ -23,6 +23,10 @@ class ToggleRequest(BaseModel):
     confirm: bool = False
 
 
+class VerifyRequest(BaseModel):
+    wait: int = Field(default=60, ge=1, le=120)
+
+
 def _audit(settings, username: str, action: str, target: str, outcome: str, detail: str, ip: str) -> None:
     with db.session(settings) as conn:
         db.audit(conn, username, action, target[:200], outcome, detail[:300], ip)
@@ -81,6 +85,26 @@ def remote_enable(payload: ToggleRequest, request: Request, current: dict = Depe
         ip,
     )
     return {**remote_access.admin_status(settings), "apply": applied}
+
+
+@router.post("/verify")
+def remote_verify(request: Request, payload: VerifyRequest | None = None, current: dict = Depends(require_write)) -> dict:
+    """Wait for the saved https bridge address to answer through Cloudflare."""
+    settings = request.app.state.settings
+    ip = client_ip(request)
+    username = current["username"]
+    wait = payload.wait if payload is not None else 60
+    result = remote_access.verify_public(settings, timeout=wait)
+    _audit(
+        settings,
+        username,
+        "remote.verify",
+        str(result.get("url") or "")[:200],
+        "ok" if result.get("ok") else "error",
+        f"attempts={result.get('attempts', 0)} status={result.get('status_code', 0)}",
+        ip,
+    )
+    return result
 
 
 @router.post("/disable")

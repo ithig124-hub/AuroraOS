@@ -81,6 +81,7 @@ PROMPT_PATTERNS = (
 )
 DENIED_SUDO_MESSAGE = (
     "From the web terminal, sudo is allowed only for: sudo aurora-update, "
+    "sudo aurora-remote-setup (remote access one-time setup), "
     "sudo bash /tmp/aurora-update (one-time setup), and the update script check. "
     "Nothing was run."
 )
@@ -136,6 +137,10 @@ def aurora_update_bin() -> str:
 
 def deploy_script_path() -> str:
     return os.environ.get("AURORA_TERMINAL_DEPLOY_SCRIPT") or "/opt/aurora/deploy/update.sh"
+
+
+def remote_setup_bin() -> str:
+    return os.environ.get("AURORA_TERMINAL_REMOTE_SETUP_BIN") or "/usr/local/sbin/aurora-remote-setup"
 
 
 def bootstrap_script_path() -> str:
@@ -349,6 +354,33 @@ def _privileged_plan(tokens: list[str], raw: str) -> Plan | None:
         target_base = os.path.basename(target)
         if target_base == "aurora-update" or target == aurora_update_bin():
             return _plan_update(rest[1:], use_sudo=True)
+        if target_base == "aurora-remote-setup" or target == remote_setup_bin():
+            if len(rest) != 1:
+                raise TerminalError(
+                    "invalid_remote_setup_args",
+                    "The remote access setup command takes no arguments. Save the bridge address and bridge key in the card first, then run: sudo aurora-remote-setup",
+                    403,
+                )
+            binary = remote_setup_bin()
+            if not os.path.isfile(binary) or not os.access(binary, os.X_OK):
+                raise TerminalError(
+                    "remote_setup_not_installed",
+                    "The remote access setup command is not installed yet. Update Aurora first (sudo aurora-update), then run it again.",
+                    409,
+                )
+            sudo_binary = sudo_bin()
+            if not os.path.isfile(sudo_binary) or not os.access(sudo_binary, os.X_OK):
+                raise TerminalError("sudo_missing", "sudo is not installed on this Pi.", 503)
+            return Plan(
+                argv=[sudo_binary, "-n", binary],
+                kind="remote_setup",
+                confirm=True,
+                confirm_reason=(
+                    "This installs cloudflared if needed, starts the Aurora remote access service at boot, "
+                    "and checks the https bridge link. The home network address keeps working."
+                ),
+                timeout=300,
+            )
         bash_names = {shell_bin(), "bash", "/bin/bash", "/usr/bin/bash"}
         if target in bash_names and len(rest) >= 2:
             script = rest[1]
@@ -384,6 +416,7 @@ def _false_privilege_hint(raw: str) -> bool:
     return (
         "sudo" in lowered
         or "aurora-update" in lowered
+        or "aurora-remote-setup" in lowered
         or "aurora-privileged-rollback" in lowered
         or "pkexec" in lowered
         or "doas" in lowered
@@ -452,7 +485,7 @@ def plan_command(command: str, settings: Settings | None = None) -> Plan:
 
 def is_update_command(command: str) -> bool:
     lowered = (command or "").lower()
-    return "aurora-update" in lowered or "update.sh" in lowered
+    return "aurora-update" in lowered or "update.sh" in lowered or "aurora-remote-setup" in lowered
 
 
 # -- runtime status ----------------------------------------------------------
@@ -1124,12 +1157,7 @@ def ws_authorize(websocket, settings: Settings) -> tuple[bool, str, str]:
             return False, "remote_disabled", "Remote access is turned off in Aurora."
         if not state["enabled"]:
             return False, "remote_not_configured", "Remote access is not set up on Aurora yet."
-        candidate = (
-            websocket.headers.get(remote_access.HEADER_NAME)
-            or websocket.cookies.get(remote_access.COOKIE_NAME)
-            or ""
-        )
-        if not remote_access.valid_key(candidate, settings):
+        if not remote_access.valid_key(remote_access.candidate_key(websocket), settings):
             return False, "remote_key_required", "This Aurora link is protected. Enter the remote key to continue."
     origin = (websocket.headers.get("origin") or "").strip()
     if not origin:
@@ -1182,6 +1210,29 @@ def active_session_count() -> int:
 # -- status payload ----------------------------------------------------------
 
 
+def _remote_setup_status(settings: Settings) -> dict:
+    """What the Terminal page needs for the Cloudflare bridge one-time setup."""
+    try:
+        state = remote_access.status(settings)
+    except Exception:  # noqa: BLE001 - status must still load
+        state = {"url": "", "enabled": False, "configured": False, "disabled": False}
+    binary = remote_setup_bin()
+    available = os.path.isfile(binary) and os.access(binary, os.X_OK)
+    return {
+        "command": "sudo aurora-remote-setup",
+        "available": available,
+        "url": state.get("url") or "",
+        "enabled": bool(state.get("enabled")),
+        "configured": bool(state.get("configured")),
+        "disabled": bool(state.get("disabled")),
+        "note": (
+            "Type the bridge address and bridge key, then press Save key and set up. "
+            "It installs cloudflared, saves the key for Aurora, starts aurora-tunnel.service at boot and shows the https link. "
+            "The home Wi-Fi address keeps working as it does now."
+        ),
+    }
+
+
 def status(settings: Settings, *, remote: bool = False) -> dict:
     base = {
         "available": True,
@@ -1216,6 +1267,7 @@ def status(settings: Settings, *, remote: bool = False) -> dict:
             ),
         },
         "bootstrap_state": read_bootstrap_state(settings),
+        "remote_setup": _remote_setup_status(settings),
         "logs": [],
     }
     try:

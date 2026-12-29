@@ -454,6 +454,16 @@ def trash_item(payload: ItemIdRequest, request: Request, current: dict = Depends
         _translate(exc)
 
 
+@router.delete("/items/{item_id}")
+def delete_item(item_id: str, request: Request, current: dict = Depends(require_write)) -> dict:
+    """Soft-delete one item (the REST form of POST /trash)."""
+    try:
+        result = chronicle.trash_item(request.app.state.settings, item_id, current["username"])
+    except chronicle.ChronicleError as exc:
+        _translate(exc)
+    return {"ok": True, "trashed": True, "item": result.get("item")}
+
+
 @router.post("/restore")
 def restore_item(payload: ItemIdRequest, request: Request, current: dict = Depends(require_write)) -> dict:
     try:
@@ -464,6 +474,12 @@ def restore_item(payload: ItemIdRequest, request: Request, current: dict = Depen
 
 @router.post("/trash/empty")
 def empty_trash(request: Request, current: dict = Depends(require_write)) -> dict:
+    return chronicle.empty_trash(request.app.state.settings, current["username"])
+
+
+@router.delete("/trash")
+def delete_all_trashed(request: Request, current: dict = Depends(require_write)) -> dict:
+    """Delete Aurora's own copies of every trashed item (REST alias)."""
     return chronicle.empty_trash(request.app.state.settings, current["username"])
 
 

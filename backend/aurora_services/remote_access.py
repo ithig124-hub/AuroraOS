@@ -25,16 +25,20 @@ import json
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import time
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
+from urllib.request import Request as UrlRequest, urlopen
 
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from starlette.requests import Request
 
 COOKIE_NAME = "aurora_key"
 HEADER_NAME = "x-aurora-key"
+QUERY_NAME = "aurora_key"
 LOGIN_PATH = "/remote-login"
 REMOTE_SCRIPT_DEFAULT = "/usr/local/sbin/aurora-remote"
 KEY_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
@@ -137,6 +141,19 @@ def valid_key(candidate: str, settings) -> bool:
     if not expected or not candidate:
         return False
     return hmac.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8"))
+
+
+def candidate_key(connection) -> str:
+    """The key presented by a request: header, session cookie or query value."""
+    headers = connection.headers
+    cookies = getattr(connection, "cookies", None)
+    query = getattr(connection, "query_params", None)
+    value = headers.get(HEADER_NAME)
+    if not value and cookies is not None:
+        value = cookies.get(COOKIE_NAME)
+    if not value and query is not None:
+        value = query.get(QUERY_NAME, "")
+    return (value or "").strip()
 
 
 def validate_url(value: str) -> str:
@@ -292,6 +309,92 @@ def tunnel_active() -> bool | None:
     return (result.stdout or "").strip() == "active" or result.returncode == 0
 
 
+def verify_public(settings, timeout: int = 60, interval: float = 2.0) -> dict:
+    """Check that the saved https bridge address answers through Cloudflare.
+
+    Polls the public /api/chronicle/v1/health route with the saved remote key.
+    The tunnel may need a few seconds after a restart to register its quick
+    tunnel with the Worker, so this retries until the timeout. The key is
+    never returned in the result or the message.
+    """
+    state = status(settings)
+    url = state.get("url") or ""
+    key = state.get("key") or ""
+    if not state.get("enabled") or not url or not key:
+        return {
+            "ok": False,
+            "url": url,
+            "attempts": 0,
+            "elapsed_seconds": 0.0,
+            "message": "Remote access is not saved and turned on in Aurora yet.",
+        }
+    endpoint = url.rstrip("/") + "/api/chronicle/v1/health"
+    started = time.monotonic()
+    deadline = started + max(1, int(timeout))
+    attempts = 0
+    last_message = "The https link did not answer yet."
+    last_status = 0
+    context = ssl.create_default_context()
+    while True:
+        attempts += 1
+        remaining = max(1.0, deadline - time.monotonic())
+        request = UrlRequest(
+            endpoint,
+            headers={
+                "X-Aurora-Key": key,
+                "Accept": "application/json",
+                "User-Agent": "Aurora-bridge-check/1.0",
+            },
+        )
+        try:
+            with urlopen(request, timeout=min(15.0, remaining), context=context) as response:  # noqa: S310 - saved https URL
+                raw = response.read(65536)
+                last_status = response.status
+                try:
+                    payload = json.loads(raw.decode("utf-8", "replace"))
+                except ValueError:
+                    payload = {}
+                if isinstance(payload, dict) and payload.get("status") == "ok" and payload.get("service") == "chronicle":
+                    return {
+                        "ok": True,
+                        "url": url,
+                        "status_code": last_status,
+                        "server_id": str(payload.get("serverId") or ""),
+                        "attempts": attempts,
+                        "elapsed_seconds": round(time.monotonic() - started, 1),
+                        "message": "The https link answered through Cloudflare and reached Aurora.",
+                    }
+                last_message = "The https link answered, but not with Aurora's Chronicle health reply."
+        except HTTPError as exc:
+            last_status = exc.code
+            detail = ""
+            try:
+                body = exc.read(16384).decode("utf-8", "replace")
+                parsed = json.loads(body)
+                detail = str((parsed.get("error") or {}).get("message") or "")
+            except Exception:  # noqa: BLE001 - the status code is enough
+                detail = ""
+            if exc.code == 401:
+                last_message = "The Worker or Aurora refused the bridge key (HTTP 401). Check that the saved key matches the Worker."
+            elif exc.code == 503:
+                last_message = detail or "Aurora is not reachable through the tunnel yet (HTTP 503)."
+            else:
+                last_message = detail or f"The https link answered HTTP {exc.code}."
+        except (URLError, OSError, ssl.SSLError) as exc:
+            reason = getattr(exc, "reason", exc)
+            last_message = f"The https link could not be reached yet: {reason}"
+        if time.monotonic() >= deadline:
+            return {
+                "ok": False,
+                "url": url,
+                "status_code": last_status,
+                "attempts": attempts,
+                "elapsed_seconds": round(time.monotonic() - started, 1),
+                "message": last_message[:300],
+            }
+        time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
+
+
 def admin_status(settings) -> dict:
     """Everything the Remote Access page needs. The caller already has access."""
     state = status(settings)
@@ -374,8 +477,7 @@ def guard(request: Request, settings) -> JSONResponse | HTMLResponse | None:
     state = status(settings)
     if state["disabled"] or not state["enabled"]:
         return _remote_refusal(settings, request, _wants_json(request))
-    candidate = request.headers.get(HEADER_NAME) or request.cookies.get(COOKIE_NAME) or ""
-    if valid_key(candidate, settings):
+    if valid_key(candidate_key(request), settings):
         return None
     message = "This Aurora link is protected. Enter the remote key to continue."
     if _wants_json(request):
@@ -411,7 +513,7 @@ async def login(request: Request, settings) -> HTMLResponse | RedirectResponse |
         return _login_page("Remote access is not set up on Aurora yet.", status_code=503)
     if not valid_key(key, settings):
         return _login_page("That key is not correct. Check the remote key on the Pi and try again.", status_code=401)
-    secure = request.headers.get("x-forwarded-proto", "").split(",")[0].strip() == "https"
+    secure = request_is_remote(request) or request.headers.get("x-forwarded-proto", "").split(",")[0].strip() == "https"
     if request.headers.get("accept", "").startswith("application/json") or "application/json" in request.headers.get(
         "content-type", ""
     ):

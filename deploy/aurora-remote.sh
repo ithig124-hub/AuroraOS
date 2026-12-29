@@ -93,18 +93,27 @@ ensure_cloudflared
 
 cat > "$RUNNER" <<EOF
 #!/usr/bin/env bash
-# Starts the Aurora quick tunnel and publishes its current URL to the Worker,
-# so the stable $URL address always reaches this Pi.
+# Starts the Aurora quick tunnel and keeps publishing its current URL to the
+# Worker, so the stable $URL address always reaches this Pi. Runs as
+# aurora-tunnel.service and starts again at boot.
 set -uo pipefail
 WORKER_URL="$URL"
 REMOTE_KEY="$KEY"
 PORT="$PORT"
 CLOUDFLARED="$CLOUDFLARED_BIN"
 LOG="/run/aurora-tunnel.log"
-rm -f "\$LOG"
+URL_FILE="/run/aurora-tunnel-url"
+rm -f "\$LOG" "\$URL_FILE"
 "\$CLOUDFLARED" tunnel --no-autoupdate --url "http://127.0.0.1:\$PORT" >"\$LOG" 2>&1 &
 CHILD=\$!
-trap 'kill \$CHILD 2>/dev/null || true; wait \$CHILD 2>/dev/null || true; exit 0' TERM INT
+REGISTER_PID=""
+cleanup() {
+  [ -n "\$REGISTER_PID" ] && kill "\$REGISTER_PID" 2>/dev/null || true
+  kill "\$CHILD" 2>/dev/null || true
+  wait "\$CHILD" 2>/dev/null || true
+  exit 0
+}
+trap cleanup TERM INT
 URL_FOUND=""
 for _ in \$(seq 1 60); do
   URL_FOUND=\$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "\$LOG" | head -n1 || true)
@@ -117,16 +126,25 @@ if [ -z "\$URL_FOUND" ]; then
   wait \$CHILD
   exit 1
 fi
+echo "\$URL_FOUND" > "\$URL_FILE"
 echo "aurora-tunnel: quick tunnel is \$URL_FOUND"
-for _ in \$(seq 1 10); do
-  if curl -fsS -m 20 -X POST "\$WORKER_URL/__aurora/register" \\
-      -H "Authorization: Bearer \$REMOTE_KEY" -H "Content-Type: application/json" \\
-      -d "{\"url\":\"\$URL_FOUND\"}" >/dev/null; then
-    echo "aurora-tunnel: published to \$WORKER_URL"
-    break
-  fi
-  sleep 3
-done
+# Keep the Worker's saved target fresh: register now, then again every minute
+# while the tunnel process is alive. A quick tunnel URL changes when
+# cloudflared restarts, and the Worker loses nothing if a registration is late.
+(
+  while kill -0 "\$CHILD" 2>/dev/null; do
+    for _ in \$(seq 1 5); do
+      if curl -fsS -m 20 -X POST "\$WORKER_URL/__aurora/register" \\
+          -H "Authorization: Bearer \$REMOTE_KEY" -H "Content-Type: application/json" \\
+          -d "{\"url\":\"\$URL_FOUND\"}" >/dev/null 2>&1; then
+        break
+      fi
+      sleep 3
+    done
+    sleep 60
+  done
+) &
+REGISTER_PID=\$!
 wait \$CHILD
 EOF
 chmod 0700 "$RUNNER"

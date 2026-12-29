@@ -16,11 +16,13 @@
 #     disk by this script or by Aurora.
 #
 #   Worker-only mode (from any Linux machine, no root or systemd needed):
-#     CF_API_TOKEN=... bash deploy/cloudflare-tunnel.sh --worker-only --account-id <ID>
+#     CF_API_TOKEN=... bash deploy/cloudflare-tunnel.sh --worker-only --account-id <ID> [--kv-id <ID>] [--url https://...]
 #     Creates/updates only the Worker and its KV store (one KV key: target),
 #     then prints the Worker URL and a new remote key. Use that URL and key in
-#     Aurora's Remote Access page on the Pi. It does not touch cloudflared,
-#     systemd, or any update bucket or other Worker.
+#     Aurora's Remote Access page or Terminal page on the Pi. It does not
+#     touch cloudflared, systemd, or any update bucket or other Worker.
+#     AURORA_REMOTE_KEY in the environment (or --key) sets the bridge key;
+#     --kv-id reuses an existing KV namespace instead of listing or creating one.
 #
 #   Named tunnel mode (you have a domain on Cloudflare):
 #     sudo bash deploy/cloudflare-tunnel.sh --tunnel-token <TOKEN> --url https://aurora.example.com
@@ -43,9 +45,10 @@ DATA_DIR="${AURORA_DATA_DIR:-/var/lib/aurora}"
 DROPIN_DIR=/etc/systemd/system/aurora-api.service.d
 WORKER_NAME="aurora-home"
 WORKER_ONLY=0
-KEY=""
+KEY="${AURORA_REMOTE_KEY:-}"
 API_TOKEN="${CF_API_TOKEN:-}"
 ACCOUNT_ID=""
+KV_ID="${AURORA_KV_ID:-}"
 TUNNEL_TOKEN=""
 PUBLIC_URL=""
 CLOUDFLARED_BIN="/usr/local/bin/cloudflared"
@@ -59,6 +62,7 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --api-token) API_TOKEN="${2:-}"; shift 2 ;;
     --account-id) ACCOUNT_ID="${2:-}"; shift 2 ;;
+    --kv-id) KV_ID="${2:-}"; shift 2 ;;
     --worker) WORKER_NAME="${2:-}"; shift 2 ;;
     --worker-only) WORKER_ONLY=1; shift ;;
     --tunnel-token) TUNNEL_TOKEN="${2:-}"; shift 2 ;;
@@ -229,32 +233,29 @@ cf_api() {
 }
 
 deploy_worker() {
-  say "Checking the Cloudflare account"
-  local accounts
-  accounts="$(cf_api GET "/accounts?per_page=50")" || fail "Cloudflare rejected the API token. Check the token and its scopes (Workers Scripts:Edit, Workers KV Storage:Edit, Account:Read)."
-  local picked
-  picked="$(ACCOUNT_ID="$ACCOUNT_ID" python3 - "$accounts" <<'PY'
-import json, os, sys
+  if [ -z "$ACCOUNT_ID" ]; then
+    say "Checking the Cloudflare account"
+    local accounts
+    accounts="$(cf_api GET "/accounts?per_page=50")" || fail "Cloudflare rejected the API token. Check the token and its scopes (Workers Scripts:Edit, Workers KV Storage:Edit, Account:Read)."
+    ACCOUNT_ID="$(python3 - "$accounts" <<'PY'
+import json, sys
 data = json.loads(sys.argv[1])
 rows = data.get("result") or []
-wanted = os.environ.get("ACCOUNT_ID") or ""
-if wanted:
-    match = [r for r in rows if r.get("id") == wanted]
-    if not match:
-        sys.exit("Account id not found for this token.")
-    print(match[0]["id"]); raise SystemExit
 if not rows:
     sys.exit("This token cannot list any Cloudflare account. Give a token with Account:Read, or pass --account-id.")
 print(rows[0]["id"])
 PY
 )" || fail "Could not choose a Cloudflare account. Pass --account-id."
-  [ -n "$ACCOUNT_ID" ] || ACCOUNT_ID="$picked"
+  fi
   ok "Using account $ACCOUNT_ID"
 
-  say "Checking the workers.dev subdomain"
-  local subdomain_json subdomain
-  subdomain_json="$(cf_api GET "/accounts/$ACCOUNT_ID/workers/subdomain" 2>/dev/null || true)"
-  subdomain="$(python3 - "$subdomain_json" <<'PY'
+  if [ -n "$PUBLIC_URL" ]; then
+    ok "Worker address: $PUBLIC_URL"
+  else
+    say "Checking the workers.dev subdomain"
+    local subdomain_json subdomain
+    subdomain_json="$(cf_api GET "/accounts/$ACCOUNT_ID/workers/subdomain" 2>/dev/null || true)"
+    subdomain="$(python3 - "$subdomain_json" <<'PY'
 import json, sys
 try:
     data = json.loads(sys.argv[1])
@@ -263,16 +264,19 @@ except Exception:
     print("")
 PY
 )"
-  if [ -z "$subdomain" ]; then
-    subdomain="$(cf_api GET "/accounts/$ACCOUNT_ID/subdomain" 2>/dev/null | python3 -c 'import json,sys; print(((json.load(sys.stdin).get("result") or {}).get("subdomain") or "").strip())' 2>/dev/null || true)"
+    if [ -z "$subdomain" ]; then
+      subdomain="$(cf_api GET "/accounts/$ACCOUNT_ID/subdomain" 2>/dev/null | python3 -c 'import json,sys; print(((json.load(sys.stdin).get("result") or {}).get("subdomain") or "").strip())' 2>/dev/null || true)"
+    fi
+    [ -n "$subdomain" ] || fail "This account has no workers.dev subdomain yet, or the token cannot read it. Pass --url https://$WORKER_NAME.<your-subdomain>.workers.dev and run again."
+    PUBLIC_URL="https://${WORKER_NAME}.${subdomain}.workers.dev"
+    ok "Workers subdomain: $subdomain"
   fi
-  [ -n "$subdomain" ] || fail "This account has no workers.dev subdomain yet. Open Cloudflare dashboard > Workers & Pages once and finish the workers.dev setup, then run this script again."
-  ok "Workers subdomain: $subdomain"
 
   say "Preparing the Worker KV store"
-  local kv_json kv_id
-  kv_json="$(cf_api GET "/accounts/$ACCOUNT_ID/storage/kv/namespaces?per_page=100")" || fail "Could not list KV namespaces."
-  kv_id="$(python3 - "$kv_json" "$WORKER_NAME-kv" <<'PY'
+  local kv_json kv_id="$KV_ID"
+  if [ -z "$kv_id" ]; then
+    kv_json="$(cf_api GET "/accounts/$ACCOUNT_ID/storage/kv/namespaces?per_page=100")" || fail "Could not list KV namespaces."
+    kv_id="$(python3 - "$kv_json" "$WORKER_NAME-kv" <<'PY'
 import json, sys
 data = json.loads(sys.argv[1]); wanted = sys.argv[2]
 for row in data.get("result") or []:
@@ -280,12 +284,15 @@ for row in data.get("result") or []:
         print(row.get("id")); break
 PY
 )"
-  if [ -z "$kv_id" ]; then
-    kv_json="$(cf_api POST "/accounts/$ACCOUNT_ID/storage/kv/namespaces" --data "{\"title\":\"$WORKER_NAME-kv\"}")" || fail "Could not create the KV namespace."
-    kv_id="$(python3 -c 'import json,sys; print((json.load(sys.stdin).get("result") or {}).get("id") or "")' <<<"$kv_json")"
+    if [ -z "$kv_id" ]; then
+      kv_json="$(cf_api POST "/accounts/$ACCOUNT_ID/storage/kv/namespaces" --data "{\"title\":\"$WORKER_NAME-kv\"}")" || fail "Could not create the KV namespace."
+      kv_id="$(python3 -c 'import json,sys; print((json.load(sys.stdin).get("result") or {}).get("id") or "")' <<<"$kv_json")"
+    fi
+    [ -n "$kv_id" ] || fail "Could not create or find the KV namespace."
+    ok "KV namespace $WORKER_NAME-kv is $kv_id"
+  else
+    ok "KV namespace id: $kv_id"
   fi
-  [ -n "$kv_id" ] || fail "Could not create or find the KV namespace."
-  ok "KV namespace $WORKER_NAME-kv is $kv_id"
 
   say "Deploying Worker $WORKER_NAME"
   local worker_js
@@ -307,7 +314,6 @@ if not data.get("success", True):
 PY
   ok "Worker deployed"
 
-  PUBLIC_URL="https://${WORKER_NAME}.${subdomain}.workers.dev"
   if [ "$WORKER_ONLY" -eq 0 ]; then
     write_remote_state "$PUBLIC_URL" "cloudflare-worker"
     write_quick_service "$PUBLIC_URL"

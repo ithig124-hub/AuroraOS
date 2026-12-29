@@ -329,6 +329,60 @@ def test_trash_restore_and_empty(client):
     assert client.post(f"{BASE}/restore", json={"itemId": item_id}).status_code == 404
 
 
+def test_chronicle_upload_download_and_delete_work_through_the_remote_bridge(client, monkeypatch):
+    key = "chronicle-remote-key-123456"
+    monkeypatch.setenv("AURORA_REMOTE_KEY", key)
+    remote = {"cf-ray": "bridge-test"}
+    # Without the bridge key, a remote request is refused before any route runs.
+    blocked = client.get(f"{BASE}/health", headers=remote)
+    assert blocked.status_code == 401
+    headers = {**remote, "X-Aurora-Key": key}
+
+    data = _png_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    start = client.post(
+        f"{BASE}/uploads",
+        headers=headers,
+        json={
+            "name": "bridge-photo.png",
+            "parentId": None,
+            "sizeBytes": len(data),
+            "mimeType": "image/png",
+            "sha256": digest,
+            "idempotencyKey": "idem-bridge",
+        },
+    )
+    assert start.status_code == 200, start.text
+    upload_id = start.json()["uploadId"]
+    chunk = client.put(
+        f"{BASE}/uploads/{upload_id}/chunk",
+        params={"offset": 0},
+        headers={**headers, "Content-Type": "application/octet-stream"},
+        content=data,
+    )
+    assert chunk.status_code == 200, chunk.text
+    assert chunk.json()["acknowledgedOffset"] == len(data)
+    commit = client.post(f"{BASE}/uploads/{upload_id}/commit", headers=headers)
+    assert commit.status_code == 200, commit.text
+    committed = commit.json()
+    assert committed["verified"] is True and committed["sha256"] == digest
+    item_id = committed["itemId"]
+
+    listed = client.get(f"{BASE}/items", headers=headers)
+    assert listed.status_code == 200
+    assert any(item["id"] == item_id for item in listed.json()["items"])
+    download = client.get(f"{BASE}/items/{item_id}/content", headers=headers)
+    assert download.status_code == 200 and download.content == data
+
+    # Delete works both with the REST DELETE alias and the existing trash routes.
+    deleted = client.delete(f"{BASE}/items/{item_id}", headers=headers)
+    assert deleted.status_code == 200 and deleted.json()["trashed"] is True
+    assert client.get(f"{BASE}/items/{item_id}/content", headers=headers).status_code == 404
+    emptied = client.delete(f"{BASE}/trash", headers=headers)
+    assert emptied.status_code == 200 and emptied.json()["removed"] >= 1
+    assert all(item["id"] != item_id for item in client.get(f"{BASE}/items", headers=headers).json()["items"])
+
+
 def test_pair_request_can_be_accepted_without_typing_a_code(client, monkeypatch):
     monkeypatch.delenv("AURORA_CHRONICLE_PAIR_CODE", raising=False)
     first = client.get(f"{BASE}/pair-request")

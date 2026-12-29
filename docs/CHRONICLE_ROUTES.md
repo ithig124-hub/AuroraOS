@@ -121,7 +121,13 @@ Optional environment variables:
 
 ## Routes
 
-Base path: `/api/chronicle/v1`.
+Base path: `/api/chronicle/v1`. Through the Cloudflare bridge (1.0.18) every route
+below works with `https://<bridge>/api/chronicle/v1/...` and the `X-Aurora-Key`
+header; browsers sign in once with the bridge key and use the `aurora_key`
+session cookie. Uploads (`POST /uploads`, `PUT .../chunk` up to 4 MiB),
+verification (`POST .../commit`), download (`GET /items/{id}/content`) and
+delete (`POST /trash`, `DELETE /items/{id}`, `POST /trash/empty`,
+`DELETE /trash`) are covered by tests through the remote key gate.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
@@ -148,8 +154,10 @@ Base path: `/api/chronicle/v1`.
 | GET | `/uploads/{id}` | Upload state, acknowledged offset, expiry (24 h) |
 | POST | `/uploads/{id}/commit` | Re-read the part file, check size and SHA-256, store the item on its drive. Returns `{itemId, verified, sizeBytes, sha256, driveId, driveLabel}` |
 | POST | `/trash` | Soft-delete one item `{itemId}` |
+| DELETE | `/items/{id}` | Soft-delete one item (REST alias of `POST /trash`), 1.0.18 |
 | POST | `/restore` | Restore one item `{itemId}` |
 | POST | `/trash/empty` | Delete Aurora's own copies of trashed items |
+| DELETE | `/trash` | Delete Aurora's own copies of trashed items (REST alias), 1.0.18 |
 | GET | `/albums` | List albums with their item IDs |
 | POST | `/albums` | Create album `{name}` |
 | POST | `/albums/{id}/items` | Link an existing item `{itemId, order}`; no bytes are copied |

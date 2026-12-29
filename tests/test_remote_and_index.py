@@ -39,6 +39,27 @@ def test_remote_requests_are_refused_when_no_key_is_set(client, monkeypatch):
     assert blocked.json()["error"]["code"] == "remote_not_configured"
 
 
+def test_remote_query_key_works_once_for_api_and_is_accepted_for_websocket(client, monkeypatch):
+    monkeypatch.setenv("AURORA_REMOTE_KEY", "query-key-1234567890")
+    # A query key on an API call is accepted without a header or cookie.
+    allowed = client.get(
+        "/api/chronicle/v1/health?aurora_key=query-key-1234567890",
+        headers={"cf-ray": "abc123"},
+    )
+    assert allowed.status_code == 200
+    wrong = client.get("/api/chronicle/v1/health?aurora_key=wrong-key", headers={"cf-ray": "abc123"})
+    assert wrong.status_code == 401
+    # The browser sign-in cookie is marked Secure for Cloudflare requests.
+    login = client.post(
+        "/remote-login",
+        data={"key": "query-key-1234567890"},
+        headers={"cf-ray": "abc123"},
+        follow_redirects=False,
+    )
+    assert login.status_code == 303
+    assert "secure" in login.headers.get("set-cookie", "").lower()
+
+
 def test_remote_login_cookie_opens_the_ui(client, monkeypatch):
     monkeypatch.setenv("AURORA_REMOTE_KEY", "cookie-key-1234567890")
     page = client.get("/", headers={"cf-ray": "x"})
@@ -50,8 +71,14 @@ def test_remote_login_cookie_opens_the_ui(client, monkeypatch):
         "/remote-login", data={"key": "cookie-key-1234567890"}, headers={"cf-ray": "x"}, follow_redirects=False
     )
     assert good.status_code == 303
-    assert good.cookies.get(remote_access.COOKIE_NAME)
-    opened = client.get("/api/chronicle/v1/health", headers={"cf-ray": "x"})
+    cookie_value = good.cookies.get(remote_access.COOKIE_NAME)
+    assert cookie_value
+    # The remote cookie is Secure, so a test client on plain http must send it
+    # explicitly (a browser on https:// sends it automatically).
+    opened = client.get(
+        "/api/chronicle/v1/health",
+        headers={"cf-ray": "x", "cookie": f"{remote_access.COOKIE_NAME}={cookie_value}"},
+    )
     assert opened.status_code == 200
 
 

@@ -350,7 +350,9 @@ Accept. If `AURORA_CHRONICLE_PAIR_CODE` is set, its code is still required
 | GET | `/uploads/{id}` | Upload state and acknowledged offset (resume) |
 | POST | `/uploads/{id}/commit` | Re-hash the stored bytes and commit; `verified: true` only when the SHA-256 matches. Returns `itemId`, `verified`, `sizeBytes`, `sha256`, `driveId`, `driveLabel` |
 | POST | `/trash` / `/restore` | Soft delete / restore one item `{itemId}` |
+| DELETE | `/items/{id}` | Soft delete one item (REST alias), 1.0.18 |
 | POST | `/trash/empty` | Delete Aurora's own copies of trashed items |
+| DELETE | `/trash` | Delete Aurora's own copies of trashed items (REST alias), 1.0.18 |
 | GET `/albums`, POST `/albums`, POST `/albums/{id}/items` | Album list, create `{name}`, add an existing item `{itemId, order}` |
 
 Uploads go to a connected drive only. At start, Aurora chooses the drive named

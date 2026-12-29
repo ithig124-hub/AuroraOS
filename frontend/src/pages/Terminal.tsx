@@ -47,6 +47,26 @@ type Preflight = {
   ssh_note: string;
 };
 
+type RemoteVerify = {
+  ok: boolean;
+  url: string;
+  status_code?: number;
+  server_id?: string;
+  attempts: number;
+  elapsed_seconds: number;
+  message: string;
+};
+
+type RemoteSetupStatus = {
+  command: string;
+  available: boolean;
+  url: string;
+  enabled: boolean;
+  configured: boolean;
+  disabled: boolean;
+  note: string;
+};
+
 type TerminalStatus = {
   available: boolean;
   reason?: string;
@@ -85,6 +105,7 @@ type TerminalStatus = {
   quick: QuickAction[];
   bootstrap: { url: string; commands: string[]; note: string };
   bootstrap_state: BootstrapState;
+  remote_setup: RemoteSetupStatus;
 };
 
 type Hello = {
@@ -103,6 +124,7 @@ type AdminPrompt = { command: string; message: string };
 type Connection = "connecting" | "open" | "closed" | "expired";
 
 const MAX_DISPLAY_CHARS = 180_000;
+const DEFAULT_BRIDGE_URL = "https://aurora-home.dualcore-connect.workers.dev";
 
 async function copyText(text: string): Promise<boolean> {
   try {
@@ -161,6 +183,11 @@ export function Terminal() {
   const [preflight, setPreflight] = useState<Preflight | null>(null);
   const [preflightBusy, setPreflightBusy] = useState(false);
   const [preflightError, setPreflightError] = useState("");
+  const [bridgeUrl, setBridgeUrl] = useState(DEFAULT_BRIDGE_URL);
+  const [bridgeKey, setBridgeKey] = useState("");
+  const [bridgeBusy, setBridgeBusy] = useState(false);
+  const [bridgeError, setBridgeError] = useState("");
+  const [bridgeResult, setBridgeResult] = useState<RemoteVerify | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const outputRef = useRef<HTMLPreElement | null>(null);
@@ -188,6 +215,11 @@ export function Terminal() {
   useEffect(() => {
     if (outputRef.current) outputRef.current.scrollTop = outputRef.current.scrollHeight;
   }, [output]);
+
+  useEffect(() => {
+    const saved = status.data?.remote_setup?.url;
+    if (saved) setBridgeUrl(saved);
+  }, [status.data?.remote_setup?.url]);
 
   useEffect(() => {
     const users = status.data?.admin_users ?? [];
@@ -338,6 +370,67 @@ export function Terminal() {
       setPreflightBusy(false);
     }
   }, [bootstrapUser]);
+
+  const saveBridge = useCallback(async () => {
+    const url = bridgeUrl.trim() || DEFAULT_BRIDGE_URL;
+    setBridgeBusy(true);
+    setBridgeError("");
+    setBridgeResult(null);
+    try {
+      let key = bridgeKey.trim();
+      if (!key) {
+        const existing = await api<{ key?: string; has_credentials?: boolean }>("/remote-access");
+        key = (existing.key || "").trim();
+      }
+      if (!key) {
+        setBridgeError("Paste the bridge key first.");
+        return;
+      }
+      const saved = await api<{ url: string; apply?: { ok: boolean; message?: string; available?: boolean } }>("/remote-access/configure", {
+        method: "POST",
+        body: { url, key, confirm: true },
+      });
+      if (saved.apply && saved.apply.ok === false) {
+        setBridgeError(saved.apply.message || "The tunnel helper did not finish. Update Aurora first, then try again.");
+        return;
+      }
+      setBridgeKey("");
+      append(`\nRemote access saved for ${saved.url}. Waiting for the https link to answer through Cloudflare...\n`);
+      const verified = await api<RemoteVerify>("/remote-access/verify", { method: "POST", body: { wait: 60 } });
+      setBridgeResult(verified);
+      if (verified.ok) {
+        toast("success", "Remote access is live", verified.url || saved.url);
+        setBridgeUrl(verified.url || saved.url);
+      } else {
+        toast("error", "Saved, but the https link did not answer yet", verified.message || "Run sudo aurora-remote-setup in the terminal below.");
+      }
+      void status.reload(true);
+    } catch (err) {
+      setBridgeError(err instanceof ApiError ? err.message : "The remote access setup could not finish.");
+    } finally {
+      setBridgeBusy(false);
+    }
+  }, [bridgeUrl, bridgeKey, append, status, toast]);
+
+  const verifyBridge = useCallback(async () => {
+    setBridgeBusy(true);
+    setBridgeError("");
+    setBridgeResult(null);
+    try {
+      const verified = await api<RemoteVerify>("/remote-access/verify", { method: "POST", body: { wait: 45 } });
+      setBridgeResult(verified);
+      if (verified.ok) {
+        toast("success", "Remote access is live", verified.url);
+      } else {
+        toast("error", "The https link did not answer yet", verified.message || "Run sudo aurora-remote-setup in the terminal below.");
+      }
+      void status.reload(true);
+    } catch (err) {
+      setBridgeError(err instanceof ApiError ? err.message : "The https link check could not finish.");
+    } finally {
+      setBridgeBusy(false);
+    }
+  }, [status, toast]);
 
   // The one-time setup restarts Aurora. Poll the state and log while it runs;
   // a failed request simply means the API is restarting.
@@ -672,6 +765,112 @@ export function Terminal() {
             Use the update buttons below, or type <code className="mono small">sudo aurora-update</code>. Update Centre can also install the full update.
           </span>
         </Callout>
+      ) : null}
+
+      {status.data ? (
+        <section className="glass panel terminal-remote-setup">
+          <div className="card-head">
+            <div>
+              <div className="label">Remote access</div>
+              <h2>Cloudflare bridge one-time setup</h2>
+            </div>
+            <Badge
+              tone={status.data.remote_setup.enabled ? "ok" : status.data.remote_setup.disabled ? "warn" : "neutral"}
+              dot
+            >
+              {status.data.remote_setup.enabled ? "On" : status.data.remote_setup.disabled ? "Off" : "Not set up"}
+            </Badge>
+          </div>
+          <Callout tone={status.data.remote_setup.enabled ? "info" : "warn"} title={status.data.remote_setup.enabled ? "The Cloudflare bridge is on" : "Reach Aurora and Chronicle away from home"}>
+            <span>{status.data.remote_setup.note}</span>
+            {status.data.remote_setup.url ? (
+              <span className="small" style={{ display: "block", marginTop: 6 }}>
+                https link: <code className="mono small">{status.data.remote_setup.url}</code>
+              </span>
+            ) : null}
+          </Callout>
+          <div className="terminal-setup-grid">
+            <label className="field">
+              <span>Bridge address (https)</span>
+              <input
+                className="mono"
+                value={bridgeUrl}
+                placeholder={DEFAULT_BRIDGE_URL}
+                autoCapitalize="off"
+                autoCorrect="off"
+                autoComplete="off"
+                spellCheck={false}
+                onChange={(event) => setBridgeUrl(event.target.value)}
+              />
+            </label>
+            <label className="field">
+              <span>Bridge key</span>
+              <input
+                className="mono"
+                type="password"
+                value={bridgeKey}
+                placeholder={status.data.remote_setup.configured ? "Saved on this Pi (leave blank to keep)" : "Paste the bridge key"}
+                autoCapitalize="off"
+                autoCorrect="off"
+                autoComplete="off"
+                spellCheck={false}
+                onChange={(event) => setBridgeKey(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") void saveBridge();
+                }}
+              />
+            </label>
+            <button
+              className="btn btn-primary"
+              onClick={() => void saveBridge()}
+              disabled={bridgeBusy || !status.data.remote_setup.available || (!bridgeKey.trim() && !status.data.remote_setup.configured)}
+            >
+              <Icon name={bridgeBusy ? "refresh" : "cloud"} size={14} className={bridgeBusy ? "spin" : undefined} />
+              {bridgeBusy ? "Setting up…" : "Save key and set up"}
+            </button>
+          </div>
+          <div className="row wrap" style={{ gap: 8, alignItems: "center" }}>
+            <button
+              className="btn btn-sm"
+              onClick={() => void verifyBridge()}
+              disabled={bridgeBusy || !status.data.remote_setup.configured}
+            >
+              <Icon name="link" size={13} /> Check https link
+            </button>
+            <span className="tiny faint">
+              Or type <code className="mono small">{status.data.remote_setup.command}</code> in the terminal below.
+            </span>
+            <button
+              className="btn btn-sm"
+              onClick={() => void copy(status.data?.remote_setup.command || "", "remote-command")}
+            >
+              <Icon name="save" size={13} /> {copied === "remote-command" ? "Copied" : "Copy"}
+            </button>
+          </div>
+          {!status.data.remote_setup.available ? (
+            <p className="small terminal-error">
+              The remote access setup command is not installed yet. Update Aurora first, then reload this page.
+            </p>
+          ) : null}
+          {bridgeError ? <p className="terminal-error">{bridgeError}</p> : null}
+          {bridgeResult ? (
+            bridgeResult.ok ? (
+              <Callout title="The https link is live">
+                <span>
+                  Open <a href={bridgeResult.url} target="_blank" rel="noreferrer">{bridgeResult.url}</a> on mobile data and enter the bridge key once.
+                  Chronicle uses the same address and key.
+                </span>
+              </Callout>
+            ) : (
+              <Callout tone="warn" title="Saved, but the https link did not answer yet">
+                <span>
+                  {bridgeResult.message || "The tunnel may still be starting."} Run{" "}
+                  <code className="mono small">{status.data.remote_setup.command}</code> in the terminal below to see the result.
+                </span>
+              </Callout>
+            )
+          ) : null}
+        </section>
       ) : null}
 
       {bootstrapState && bootstrapState.state !== "idle" ? (
