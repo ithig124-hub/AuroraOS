@@ -1,0 +1,81 @@
+name: Sync 1.0.18
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Download and verify ZIP
+        run: |
+          set -euo pipefail
+          curl -fsSL -A "Mozilla/5.0" -e "https://qu.ax/0Sowj" "https://qu.ax/x/0Sowj.zip" -o "$RUNNER_TEMP/ODYSSEY-AuroraOS-1.0.18.zip"
+          echo "abcf89d43c19a3f54ff5ee4b2318b574072a7bd0f9d5e9da79d0fc78d6c21bfe  $RUNNER_TEMP/ODYSSEY-AuroraOS-1.0.18.zip" | sha256sum -c -
+          rm -rf "$RUNNER_TEMP/unzip"
+          mkdir -p "$RUNNER_TEMP/unzip"
+          unzip -q "$RUNNER_TEMP/ODYSSEY-AuroraOS-1.0.18.zip" -d "$RUNNER_TEMP/unzip"
+          test "$(cat "$RUNNER_TEMP/unzip/aurora-1.0.18/VERSION")" = "1.0.18"
+      - name: Copy into repo and commit
+        run: |
+          set -euo pipefail
+          rsync -a --delete --exclude='.git' --exclude='.github' --exclude='.gitignore' "$RUNNER_TEMP/unzip/aurora-1.0.18/" ./
+          rm -f .github/workflows/sync-118.yml
+          git config user.name "Ithiel Dwumfour"
+          git config user.email "ithiel@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "ODYSSEY 1.0.18: Cloudflare bridge one-time setup in Terminal, locked-down Worker and Chronicle delete aliases"
+            git push origin HEAD:main
+          fi
+          echo "NEW_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "ZIP=$RUNNER_TEMP/ODYSSEY-AuroraOS-1.0.18.zip" >> "$GITHUB_ENV"
+      - name: Create release and upload asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/notes.md" <<'EOF'
+          ODYSSEY AuroraOS 1.0.18 adds the one-time Cloudflare bridge setup to **System -> Terminal**, hardens the `aurora-home` Worker so it is a closed front door (not an open proxy), and adds REST delete aliases for Chronicle. Download **ODYSSEY-AuroraOS-1.0.18.zip** below, or from the mirror: https://qu.ax/0Sowj (the direct file needs the mirror page as referer).
+
+          ## What 1.0.18 changes
+          - **Terminal -> Remote access card:** type the bridge address (`https://aurora-home.dualcore-connect.workers.dev`) and bridge key, then press **Save key and set up**. Aurora saves the key in `/var/lib/aurora/remote-access.json`, installs `cloudflared` if needed, writes the tunnel runner, enables `aurora-tunnel.service` at boot, starts it, waits for the https link through Cloudflare and shows the real result. The home Wi-Fi address is unchanged.
+          - **`sudo aurora-remote-setup`:** the same check from the terminal with no arguments once the address and key are saved. It needs no Cloudflare API token, never prints the key, and prints the https link.
+          - **`POST /api/v1/remote-access/verify`:** waits up to 60 s for `https://<bridge>/api/chronicle/v1/health` with the saved key and reports the real result (including HTTP 401 key mismatch and HTTP 503 tunnel not registered yet).
+          - **Locked-down Worker `aurora-home`:** every request needs the bridge key as `X-Aurora-Key`, as the `aurora_key` cookie from its sign-in page, or once as `?aurora_key=` (then it redirects to a clean address and sets an HttpOnly, Secure, SameSite=Lax session cookie). Only Aurora paths and methods are forwarded (`/`, `/index.html`, `/remote-login`, `/logo.svg`, `/favicon.*`, `/assets/`, `/aether/`, `/wallpapers/`, `/api/`); other paths get 404 and unsupported methods get 405. WebSocket upgrades are allowed only on `/api/v1/terminal/ws`. Bodies over 16 MiB are refused; Chronicle chunks are 4 MiB. The only upstream is the public https tunnel origin registered with the key; `workers.dev`, IP literals and `localhost` are refused as targets.
+          - **Two layers of key:** the Worker forwards `x-aurora-key`, so Aurora still applies its own remote key check and on/off switch. A wrong key or turned-off remote access is refused by the Pi itself.
+          - **Tunnel stays registered:** the runner re-registers the quick tunnel URL with the Worker every minute and on every start, so the stable workers.dev address still reaches the Pi after a reboot.
+          - **Chronicle v1:** adds `DELETE /api/chronicle/v1/items/{id}` (soft delete, same as `POST /trash`) and `DELETE /api/chronicle/v1/trash` (empty trash, same as `POST /trash/empty`). Tests cover upload, SHA-256 verification, download and delete through the remote key gate.
+          - **Cloudflare deploy script:** `deploy/cloudflare-tunnel.sh` accepts `--kv-id`, `--url` and `AURORA_REMOTE_KEY`, and skips the account list when `--account-id` is given. It only creates/updates the `aurora-home` Worker and its KV namespace; it never touches any update bucket, the `dualcore-connect` Worker or DualCore files.
+
+          ## Steps for Ithiel
+          ### 1. Update the Pi to 1.0.18
+          - In Aurora: **Settings -> Update Centre -> Check for updates -> Update now**, or in **System -> Terminal** run `sudo aurora-update` (or `sudo aurora-update --check` first).
+          - Or over SSH:
+            ```
+            curl -fsSL https://raw.githubusercontent.com/ithig124-hub/AuroraOS/v1.0.18/deploy/aurora-update.sh -o /tmp/aurora-update
+            sudo bash /tmp/aurora-update
+            ```
+          - Or from the ZIP: unzip `ODYSSEY-AuroraOS-1.0.18.zip`, `cd aurora-1.0.18`, `sudo bash deploy/update.sh`.
+
+          ### 2. One-time bridge setup on the Pi (System -> Terminal)
+          1. Open `http://homecloud.local:8788/#/terminal` and reload with Ctrl+Shift+R.
+          2. In the **Remote access** card, keep the bridge address `https://aurora-home.dualcore-connect.workers.dev` and paste the bridge key (Buffy sends it separately; it is not the Cloudflare API token).
+          3. Press **Save key and set up**. Aurora installs `cloudflared`, saves the key, enables `aurora-tunnel.service` at boot and starts it.
+          4. Wait for **The https link is live**. If it still says the link did not answer, run `sudo aurora-remote-setup` in the terminal below and read the last lines; it prints the https link when the Worker and Pi agree.
+          5. Open `https://aurora-home.dualcore-connect.workers.dev` on mobile data and enter the bridge key once. Chronicle uses the same address and key.
+          - The LAN address `http://homecloud.local:8788/` keeps working as before.
+
+          ## Check
+          - `curl -s http://homecloud.local:8788/api/health` must show `"version":"1.0.18"`.
+          - `GET /api/v1/remote-access` shows `enabled: true` and the bridge URL after setup.
+          - `POST /api/v1/remote-access/verify` reports `ok: true` once the https link reaches the Pi.
+          - Tests: `tests/test_remote_access_page.py` (Worker lockdown, paths, query key/cookie, WebSocket, verify endpoint, setup scripts), `tests/test_chronicle.py` (upload, verification, download and delete through the remote gate), `tests/test_web_terminal.py`, `tests/test_remote_and_index.py`, `tests/test_privileged_update.py`.
+
+          SHA-256: `abcf89d43c19a3f54ff5ee4b2318b574072a7bd0f9d5e9da79d0fc78d6c21bfe`
+          EOF
+          gh release view v1.0.18 --repo ithig124-hub/AuroraOS >/dev/null 2>&1 || gh release create v1.0.18 --repo ithig124-hub/AuroraOS --target "$NEW_SHA" --title "ODYSSEY AuroraOS 1.0.18 - Cloudflare bridge one-time setup and locked-down Worker" --notes-file "$RUNNER_TEMP/notes.md" --latest
+          gh release upload v1.0.18 "$ZIP" --repo ithig124-hub/AuroraOS --clobber
